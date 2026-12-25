@@ -1,0 +1,18 @@
+{
+  "name": "world-of-trains",
+  "version": "1.0.0",
+  "private": true,
+  "description": "World of Trains - thế giới tàu hỏa 3D chạy trên trình duyệt",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}

@@ -1,0 +1,241 @@
+:root {
+  --panel: rgba(16, 22, 32, 0.62);
+  --panel-border: rgba(255, 255, 255, 0.12);
+  --text: #f3f6fa;
+  --muted: #aab6c6;
+  --accent: #ffc94a;
+  font-family: 'Segoe UI', system-ui, -apple-system, Roboto, 'Helvetica Neue', Arial, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #9cc3e4;
+  color: var(--text);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+#app, #app canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 14px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+}
+
+.ui { transition: opacity 0.3s; }
+body.hide-ui .ui { opacity: 0; pointer-events: none; }
+
+/* Brand */
+#brand {
+  position: fixed;
+  top: 16px;
+  left: 18px;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  pointer-events: none;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+#brand h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+}
+#hud-mode {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #1d1a10;
+  text-shadow: none;
+}
+
+/* Info */
+#info {
+  position: fixed;
+  top: 62px;
+  left: 18px;
+  padding: 12px 16px;
+  min-width: 210px;
+}
+#info .train-name { font-size: 17px; font-weight: 700; }
+#info .detail { font-size: 13px; color: var(--muted); margin-top: 2px; }
+#info .speed { margin-top: 8px; display: flex; align-items: baseline; gap: 6px; }
+#info .speed b { font-size: 28px; font-variant-numeric: tabular-nums; }
+#info .speed span { color: var(--muted); font-size: 13px; }
+#info .status { margin-top: 4px; font-size: 13px; color: var(--accent); max-width: 260px; }
+#info .status:empty { display: none; }
+#info .detail { max-width: 280px; }
+.throttle { margin-top: 6px; display: flex; align-items: center; gap: 8px; }
+.throttle button {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  font-size: 18px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+.throttle button:hover { background: rgba(255, 255, 255, 0.2); }
+.throttle button.on { background: var(--accent); color: #1d1a10; }
+#spd-label { font-size: 12px; color: var(--muted); min-width: 150px; text-align: center; }
+#spd-label.boost { color: var(--accent); font-weight: 600; }
+
+/* Time of day */
+#timebar {
+  position: fixed;
+  top: 216px;
+  right: 16px;
+  width: 190px;
+  padding: 8px 10px 10px;
+}
+#timebar .row { display: flex; align-items: center; justify-content: space-between; }
+#time-label { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+#timebar button {
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+#timebar button:hover { background: rgba(255, 255, 255, 0.22); }
+#time-play { width: 30px; height: 26px; font-size: 13px; }
+#time-slider { width: 100%; margin: 8px 0 6px; accent-color: var(--accent); cursor: pointer; }
+#timebar .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+#timebar .presets button { font-size: 11px; padding: 4px 0; }
+
+/* Minimap */
+#minimap {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  width: 190px;
+  height: 190px;
+  padding: 0;
+  cursor: crosshair;
+}
+
+/* Toolbar */
+#toolbar {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+}
+#toolbar button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  min-width: 78px;
+  transition: background 0.15s, transform 0.1s;
+}
+#toolbar button:hover { background: rgba(255, 255, 255, 0.1); }
+#toolbar button:active { transform: scale(0.96); }
+#toolbar button.active { background: var(--accent); color: #1d1a10; }
+#toolbar .ic { font-size: 22px; line-height: 1; }
+#toolbar .lb { font-size: 12px; font-weight: 600; }
+#toolbar .sep { width: 1px; align-self: stretch; margin: 6px 4px; background: var(--panel-border); }
+
+/* Hint */
+#hint {
+  position: fixed;
+  left: 18px;
+  bottom: 22px;
+  font-size: 12px;
+  color: #fff;
+  opacity: 0.85;
+  max-width: 300px;
+  line-height: 1.5;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
+  pointer-events: none;
+}
+#hint kbd {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  font-family: inherit;
+  font-size: 11px;
+}
+
+/* Fade + loading */
+#fade {
+  position: fixed;
+  inset: 0;
+  background: #0b0f16;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}
+#fade.on { opacity: 1; }
+
+#loading {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: linear-gradient(180deg, #3d7bd9 0%, #bfd9f0 100%);
+  z-index: 10;
+  transition: opacity 0.6s;
+}
+#loading.done { opacity: 0; pointer-events: none; }
+#loading .logo { font-size: 44px; font-weight: 800; text-shadow: 0 4px 20px rgba(0, 0, 0, 0.3); }
+#loading .sub { font-size: 15px; opacity: 0.9; }
+#loading .bar { width: 180px; height: 4px; border-radius: 4px; background: rgba(255, 255, 255, 0.3); overflow: hidden; }
+#loading .bar i { display: block; width: 40%; height: 100%; background: #fff; animation: load 1.1s ease-in-out infinite; }
+@keyframes load { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
+
+@media (max-width: 700px) {
+  #brand h1 { font-size: 19px; }
+  #info { top: 50px; min-width: 0; padding: 8px 12px; }
+  #info .speed b { font-size: 22px; }
+  #minimap { width: 120px; height: 120px; }
+  #timebar { top: 142px; width: 120px; padding: 6px 8px; }
+  #timebar .presets { display: none; }
+  #time-label { font-size: 13px; }
+  #toolbar { bottom: 10px; width: calc(100% - 16px); justify-content: space-between; }
+  #toolbar button { min-width: 0; padding: 6px 6px; flex: 1; }
+  #toolbar .lb { font-size: 10px; }
+  #toolbar .sep { display: none; }
+  #hint { display: none; }
+}

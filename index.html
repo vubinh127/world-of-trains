@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="description" content="World of Trains – ngắm những đoàn tàu, nhà ga, đường hầm và phố xá trong một thế giới 3D thu nhỏ." />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🚆</text></svg>" />
+    <title>World of Trains</title>
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <div id="loading">
+      <div class="logo">World of Trains</div>
+      <div class="sub">Đang xây dựng thế giới…</div>
+      <div class="bar"><i></i></div>
+    </div>
+
+    <div id="fade"></div>
+
+    <header id="brand" class="ui">
+      <h1>World of Trains</h1>
+      <span id="hud-mode">Theo dõi tàu</span>
+    </header>
+
+    <section id="info" class="ui panel">
+      <div id="hud-train" class="train-name"></div>
+      <div id="hud-detail" class="detail"></div>
+      <div class="speed"><b id="hud-speed">0</b><span>km/h</span></div>
+      <div id="throttle" class="throttle">
+        <button id="spd-down" title="Giữ để giảm tốc (S / ↓)">−</button>
+        <span id="spd-label">Tốc độ chuẩn</span>
+        <button id="spd-up" title="Giữ để tăng tốc (W / ↑)">+</button>
+      </div>
+      <div id="hud-status" class="status"></div>
+    </section>
+
+    <canvas id="minimap" class="ui panel" title="Bấm vào bản đồ nhỏ để bay tới đó"></canvas>
+
+    <section id="timebar" class="ui panel">
+      <div class="row">
+        <span id="time-label">☀️ 15:30</span>
+        <button id="time-play" title="Tạm dừng thời gian (T)">⏸</button>
+      </div>
+      <input id="time-slider" type="range" min="0" max="24" step="0.01" value="15.5" aria-label="Giờ trong ngày" />
+      <div class="presets">
+        <button data-hour="6">Bình minh</button>
+        <button data-hour="12">Trưa</button>
+        <button data-hour="18">Hoàng hôn</button>
+        <button data-hour="0">Đêm</button>
+      </div>
+    </section>
+
+    <nav id="toolbar" class="ui panel">
+      <button data-mode="follow" title="Theo dõi đoàn tàu (1)"><span class="ic">🚆</span><span class="lb">Theo dõi</span></button>
+      <button data-mode="top" title="Nhìn từ trên cao (2)"><span class="ic">🛰️</span><span class="lb">Trên cao</span></button>
+      <button data-mode="window" title="Ngồi ghế cạnh cửa sổ (3)"><span class="ic">🪟</span><span class="lb">Ghế cửa sổ</span></button>
+      <button data-mode="cab" title="Ngồi buồng lái (4)"><span class="ic">🕹️</span><span class="lb">Buồng lái</span></button>
+      <span class="sep"></span>
+      <button data-action="next" title="Đổi tàu / đổi chỗ ngồi (N)"><span class="ic">🔀</span><span class="lb">Đổi tàu</span></button>
+      <button data-action="sound" title="Bật/tắt âm thanh (M)"><span class="ic">🔊</span><span class="lb">Âm thanh</span></button>
+    </nav>
+
+    <div id="hint" class="ui"></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

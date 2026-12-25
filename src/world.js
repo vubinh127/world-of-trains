@@ -1,0 +1,735 @@
+import * as THREE from 'three';
+import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { nightify } from './night.js';
+import { TrackPath, LanePath, PathField, sweep, frameAt, trackMatrix, beam, smooth, mulberry32, intersectPaths } from './track.js';
+import { MAP_SIZE, HALF, LAKE, WATER_Y, RING, HILL, BASIN, PLATFORM_Y, EDGE, PLATFORM_W, RIVER_PTS, ROADS, buildNetwork } from './layout.js';
+import { BuildingBatch, Occupancy, buildTown, stationBuilding, placeMatrix, signTexture } from './buildings.js';
+
+export { MAP_SIZE, HALF, LAKE, WATER_Y };
+
+const RIVER_BED = -4.6;
+const LID_W = 46; // half-width of the hill "lid" laid over a tunnel
+const TUNNEL_R = 3.9;
+const TUNNEL_WALL = 4.3;
+const ROAD_HALF = 4;
+const FOUL = 0.6; // fraction of the ramp after which two lanes are clear of each other
+
+function archShape(r, wall, bottom) {
+  const s = new THREE.Shape();
+  s.moveTo(-r, bottom);
+  s.lineTo(r, bottom);
+  s.lineTo(r, wall);
+  s.absarc(0, wall, r, 0, Math.PI, false);
+  s.lineTo(-r, bottom);
+  return s;
+}
+
+/* ------------------------------------------------------------------ */
+export function buildWorld(scene) {
+  const rng = mulberry32(20261225);
+  const { lines, main, mountain } = buildNetwork();
+  const paths = lines.map((l) => l.path);
+  for (const l of lines) for (const z of l.zones) z.foul = z.ramp * FOUL;
+
+  const river = new TrackPath('Sông', RIVER_PTS, false);
+  const roads = ROADS.map((r) => ({ ...r, path: new TrackPath(r.name, r.pts, r.closed), half: ROAD_HALF, crossings: [] }));
+  const trackField = new PathField(paths);
+  const riverField = new PathField([river], 120);
+  const roadField = new PathField(roads.map((r) => r.path), 120);
+
+  /* ---------- Station sites (building positions) ---------- */
+  const stations = [];
+  for (const line of lines) {
+    for (const st of line.stations) {
+      stations.push(st);
+      if (st.shared) continue;
+      const big = st.kind === 'big';
+      const sg = st.buildingSide;
+      let ext = 4;
+      for (const p of st.platforms) {
+        if (p.side !== sg) continue;
+        const o1 = p.island ? p.island - EDGE : p.lane + p.side * (EDGE + PLATFORM_W);
+        ext = Math.max(ext, Math.abs(o1));
+      }
+      const depth = big ? 13 : 9;
+      const off = sg * (ext + 4 + depth / 2);
+      const f = frameAt(line.path, st.s);
+      st.site = { x: f.p.x + f.n.x * off, z: f.p.z + f.n.z * off, off, depth, keep: big ? 70 : 45, r: big ? 75 : 50 };
+    }
+  }
+  const sites = stations.filter((s) => s.site).map((s) => ({ ...s.site, st: s }));
+
+  const TOWNS = [
+    { name: 'Trung Tâm', x: 640, z: 20, r: 250, fill: 60, apartments: 7, yaw: 0.18 },
+    { name: 'Tây Sơn', x: -470, z: 420, r: 190, fill: 45, apartments: 0, yaw: -0.4 },
+  ];
+  const flats = [...sites.map((s) => ({ x: s.x, z: s.z, r: s.r })), ...TOWNS.map((t) => ({ x: t.x, z: t.z, r: t.r * 0.8 }))];
+
+  /* ---------- Height functions ---------- */
+  const noise = new ImprovedNoise();
+  const raw = (x, z) => {
+    const n1 = noise.noise(x * 0.0032, 0.5, z * 0.0032);
+    const n2 = noise.noise(x * 0.011, 7.3, z * 0.011);
+    const n3 = noise.noise(x * 0.03, 2.1, z * 0.03);
+    let h = Math.max(0, n1 + 0.12) * 75 + n2 * 6 + n3 * 1.5;
+    const r = Math.hypot(x, z * 1.1);
+    h += smooth(RING[0], RING[1], r) * (210 + 110 * n2 + 80 * n1);
+    const dh = Math.hypot(x - HILL.x, z - HILL.z);
+    h += HILL.h * smooth(HILL.r, 25, dh) * (0.85 + 0.35 * n2);
+    const db = Math.hypot(x - BASIN.x, z - BASIN.z);
+    h += (8 + n2 * 3 - h) * smooth(BASIN.r + 150, BASIN.r, db);
+    return h;
+  };
+
+  /* ---------- Tunnels: where the land rises well above the track ---------- */
+  const tunnels = [];
+  const tunnelDefs = [
+    { line: main, x: HILL.x, z: HILL.z, th: 15, name: 'Hầm Đồi Bắc' },
+    { line: mountain, x: 1320, z: 350, th: 20, name: 'Hầm Núi Mây' },
+  ];
+  for (const def of tunnelDefs) {
+    const P = def.line.path;
+    const c = P.project(def.x, def.z);
+    const q = { x: 0, z: 0 };
+    const rawAt = (s) => (P.sample(s, q), raw(q.x, q.z));
+    let sa = c;
+    let sb = c;
+    let lo = P.closed ? c - P.length / 2 : 40;
+    let hi = P.closed ? c + P.length / 2 : P.length - 40;
+    for (const z of def.line.zones) {
+      // keep tunnels away from passing loops and stations
+      const zc = P.closed ? c + ((((z.s0 + z.len / 2 - c) % P.length) + P.length * 1.5) % P.length) - P.length / 2 : z.s0 + z.len / 2;
+      if (zc < c) lo = Math.max(lo, zc + z.len / 2 + 40);
+      else hi = Math.min(hi, zc - z.len / 2 - 40);
+    }
+    while (sa - 2 > lo && rawAt(sa - 2) > def.th) sa -= 2;
+    while (sb + 2 < hi && rawAt(sb + 2) > def.th) sb += 2;
+    if (sb - sa < 40) continue;
+    const t = { line: def.line, name: def.name, sa, sb };
+    tunnels.push(t);
+    def.line.tunnels.push(t);
+  }
+
+  // Terrain: flattened along tracks, roads and town plazas; lake and river carved in.
+  const hn = { d: 0, path: -1, s: 0 };
+  const height = (x, z) => {
+    trackField.nearest(x, z, hn);
+    const d = hn.d;
+    let mask = smooth(16, 110, d);
+    if (hn.path >= 0) {
+      for (const t of lines[hn.path].tunnels) {
+        // near a tunnel the track runs in a narrow cutting so the portal face stays small
+        const ds = Math.max(0, t.sa - hn.s, hn.s - t.sb);
+        const k = smooth(260, 80, ds);
+        if (k > 0) mask += (smooth(10, 42, d) - mask) * k;
+      }
+    }
+    mask = Math.min(mask, smooth(7, 40, roadField.dist(x, z)));
+    for (const f of flats) {
+      const df = Math.hypot(x - f.x, z - f.z);
+      if (df < f.r + 80) mask = Math.min(mask, smooth(f.r, f.r + 80, df));
+    }
+    let h = raw(x, z) * mask - 0.06 * (1 - mask);
+    const dl = Math.hypot(x - LAKE.x, z - LAKE.z);
+    h -= smooth(LAKE.r + 45, LAKE.r - 45, dl) * (h + 6);
+    const k = smooth(42, 13, riverField.dist(x, z));
+    h += (RIVER_BED - h) * k;
+    return h;
+  };
+
+  const lidY = (x, z, d) => {
+    const r = raw(x, z);
+    return r + Math.max(0, 11.5 - r) * smooth(34, 12, d);
+  };
+  const nn = { d: 0, path: -1, s: 0 };
+  const lidDist = (x, z) => {
+    trackField.nearest(x, z, nn);
+    if (nn.path < 0 || nn.d >= LID_W) return -1;
+    for (const t of lines[nn.path].tunnels) if (nn.s >= t.sa && nn.s <= t.sb) return nn.d;
+    return -1;
+  };
+  const ground = (x, z) => {
+    const d = lidDist(x, z);
+    return d >= 0 ? lidY(x, z, d) : height(x, z);
+  };
+  const nearWater = (x, z) => Math.hypot(x - LAKE.x, z - LAKE.z) < LAKE.r + 45 || riverField.dist(x, z) < 45;
+  const isWater = (x, z) => nearWater(x, z) && ground(x, z) < WATER_Y;
+
+  /* ---------- Terrain ---------- */
+  const cNoise = new ImprovedNoise();
+  const grassA = new THREE.Color(0x4f8a35);
+  const grassB = new THREE.Color(0x86ad4a);
+  const dry = new THREE.Color(0xa7a764);
+  const sand = new THREE.Color(0xd9c891);
+  const mud = new THREE.Color(0x7d7150);
+  const rock = new THREE.Color(0x857f74);
+  const snow = new THREE.Color(0xf4f6f9);
+  const dirt = new THREE.Color(0x9c8b6a);
+  const groundColor = (x, z, h, col) => {
+    const n = cNoise.noise(x * 0.01, 1.7, z * 0.01) * 0.5 + 0.5;
+    col.copy(grassA).lerp(grassB, n);
+    const n2 = cNoise.noise(x * 0.045, 4.2, z * 0.045);
+    if (n2 > 0.25) col.lerp(dry, (n2 - 0.25) * 1.2);
+    for (const t of TOWNS) {
+      const dt = Math.hypot(x - t.x, z - t.z);
+      if (dt < t.r) col.lerp(dirt, 0.35 * smooth(t.r, t.r * 0.5, dt));
+    }
+    if (h < 1.5 && nearWater(x, z)) {
+      if (h < WATER_Y - 0.3) col.copy(mud);
+      else col.lerp(sand, 0.85);
+    }
+    if (h > 55) col.lerp(rock, smooth(55, 110, h));
+    if (h > 185) col.lerp(snow, smooth(185, 225, h));
+    return col;
+  };
+  const terrainMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0 });
+  const colorize = (geo) => {
+    const p = geo.attributes.position;
+    const colors = new Float32Array(p.count * 3);
+    const col = new THREE.Color();
+    for (let i = 0; i < p.count; i++) {
+      groundColor(p.getX(i), p.getZ(i), p.getY(i), col);
+      colors.set([col.r, col.g, col.b], i * 3);
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  };
+
+  const SEG = 300;
+  const tg = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, SEG, SEG);
+  tg.rotateX(-Math.PI / 2);
+  const tp = tg.attributes.position;
+  for (let i = 0; i < tp.count; i++) tp.setY(i, height(tp.getX(i), tp.getZ(i)));
+  colorize(tg);
+  tg.computeVertexNormals();
+  const terrain = new THREE.Mesh(tg, terrainMat);
+  terrain.receiveShadow = true;
+  terrain.name = 'terrain';
+  scene.add(terrain);
+
+  /* ---------- Water ---------- */
+  const waterMat = new THREE.MeshStandardMaterial({ color: 0x3b84bf, roughness: 0.08, metalness: 0.35, transparent: true, opacity: 0.88 });
+  const water = new THREE.Mesh(new THREE.CircleGeometry(LAKE.r + 50, 64).rotateX(-Math.PI / 2), waterMat);
+  water.position.set(LAKE.x, WATER_Y, LAKE.z);
+  water.receiveShadow = true;
+  scene.add(water);
+  const riverMat = waterMat.clone();
+  riverMat.polygonOffset = true;
+  riverMat.polygonOffsetFactor = 2;
+  riverMat.polygonOffsetUnits = 2;
+  scene.add(new THREE.Mesh(sweep(river, { step: 4 }, [[-36, WATER_Y], [36, WATER_Y]]), riverMat));
+
+  /* ---------- Tracks (main tracks + loop / platform lanes) ---------- */
+  const ballastMat = new THREE.MeshStandardMaterial({ color: 0x8d857a, roughness: 1 });
+  const railMat = new THREE.MeshStandardMaterial({ color: 0x9aa1aa, roughness: 0.35, metalness: 0.8 });
+  const sleeperMat = new THREE.MeshStandardMaterial({ color: 0x5b4636, roughness: 0.95 });
+  const tracks = [];
+  for (const line of lines) {
+    tracks.push({ path: line.path, closed: line.closed, low: false });
+    for (const z of line.zones) for (const lane of z.lanes) tracks.push({ path: new LanePath(line.path, z, lane), closed: false, low: true });
+  }
+  const ballastGeos = [];
+  const railGeos = [];
+  const sleeperItems = [];
+  const SLEEPER_GAP = 0.65;
+  for (const tr of tracks) {
+    const top = tr.low ? 0.3 : 0.32;
+    const opts = { closed: tr.closed, step: 2 };
+    ballastGeos.push(sweep(tr.path, opts, [[-3.2, 0], [-2.1, top], [2.1, top], [3.2, 0]]));
+    for (const o of [-0.7175, 0.7175]) {
+      railGeos.push(sweep(tr.path, { closed: tr.closed, step: 1.5 }, [[o - 0.04, 0.44], [o - 0.04, 0.6], [o + 0.04, 0.6], [o + 0.04, 0.44]]));
+    }
+    const n = Math.floor(tr.path.length / SLEEPER_GAP);
+    const p = { x: 0, z: 0 };
+    const t = { x: 0, z: 0 };
+    for (let i = tr.low ? 20 : 0; i < (tr.low ? n - 20 : n); i++) {
+      const s = i * SLEEPER_GAP;
+      tr.path.sample(s, p);
+      tr.path.tangent(s, t);
+      sleeperItems.push(p.x, top + 0.07, p.z, Math.atan2(t.x, t.z));
+    }
+  }
+  const ballast = new THREE.Mesh(mergeGeometries(ballastGeos), ballastMat);
+  ballast.receiveShadow = true;
+  scene.add(ballast);
+  const rails = new THREE.Mesh(mergeGeometries(railGeos), railMat);
+  rails.receiveShadow = true;
+  scene.add(rails);
+  {
+    const count = sleeperItems.length / 4;
+    const sleepers = new THREE.InstancedMesh(new THREE.BoxGeometry(2.5, 0.14, 0.24), sleeperMat, count);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const one = new THREE.Vector3(1, 1, 1);
+    for (let i = 0; i < count; i++) {
+      q.setFromAxisAngle(up, sleeperItems[i * 4 + 3]);
+      m.compose(v.set(sleeperItems[i * 4], sleeperItems[i * 4 + 1], sleeperItems[i * 4 + 2]), q, one);
+      sleepers.setMatrixAt(i, m);
+    }
+    sleepers.receiveShadow = true;
+    scene.add(sleepers);
+  }
+  // buffer stops at the ends of the mountain line
+  {
+    const geos = [];
+    const P = mountain.path;
+    for (const [s, k] of [[0.5, -1], [P.length - 0.5, 1]]) {
+      const M = trackMatrix(P, s);
+      for (const sx of [-0.72, 0.72]) {
+        geos.push(new THREE.BoxGeometry(0.2, 1.3, 0.2).translate(sx, 0.95, k * 0.3).applyMatrix4(M));
+        geos.push(beam(new THREE.Vector3(sx, 1.4, k * 0.3), new THREE.Vector3(sx, 0.6, -k * 2.2), 0.16).applyMatrix4(M));
+      }
+      geos.push(new THREE.BoxGeometry(2.8, 0.45, 0.35).translate(0, 1.75, k * 0.3).applyMatrix4(M));
+    }
+    const bs = new THREE.Mesh(mergeGeometries(geos), new THREE.MeshStandardMaterial({ color: 0xc0392b, roughness: 0.6 }));
+    bs.castShadow = true;
+    scene.add(bs);
+  }
+
+  /* ---------- Bridges (wherever a track crosses the river) ---------- */
+  const concreteMat = new THREE.MeshStandardMaterial({ color: 0xa29d93, roughness: 0.95, side: THREE.DoubleSide });
+  const steelMat = new THREE.MeshStandardMaterial({ color: 0x8a3427, roughness: 0.55, metalness: 0.4 });
+  const bridges = [];
+  for (const line of lines) {
+    const path = line.path;
+    const q = { x: 0, z: 0 };
+    let start = null;
+    for (let s = 0; s <= path.length; s += 2) {
+      path.sample(s, q);
+      const low = height(q.x, q.z) < -0.4;
+      if (low && start === null) start = s;
+      if (!low && start !== null) {
+        bridges.push({ line, s0: start - 8, s1: s + 6 });
+        start = null;
+      }
+    }
+  }
+  for (const br of bridges) {
+    const path = br.line.path;
+    const { s0, s1 } = br;
+    const len = s1 - s0;
+    const deck = new THREE.Mesh(sweep(path, { s0, s1, step: 2 }, [[-3.4, 0.02], [-3.4, -1.8], [3.4, -1.8], [3.4, 0.02]]), concreteMat);
+    deck.castShadow = deck.receiveShadow = true;
+    scene.add(deck);
+    const cGeos = [];
+    const nP = Math.max(2, Math.round(len / 24));
+    for (let k = 1; k < nP; k++) cGeos.push(new THREE.BoxGeometry(6.4, 7, 2.6).translate(0, -1.8 - 3.5, 0).applyMatrix4(trackMatrix(path, s0 + (k * len) / nP)));
+    for (const s of [s0, s1]) cGeos.push(new THREE.BoxGeometry(7.6, 7, 4).translate(0, -0.12 - 3.5, 0).applyMatrix4(trackMatrix(path, s)));
+    const piers = new THREE.Mesh(mergeGeometries(cGeos), concreteMat);
+    piers.castShadow = piers.receiveShadow = true;
+    scene.add(piers);
+    const node = (s, o, y) => {
+      const { p, n } = frameAt(path, s);
+      return new THREE.Vector3(p.x + n.x * o, y, p.z + n.z * o);
+    };
+    const n = Math.max(2, Math.round(len / 8));
+    const stp = len / n;
+    const tGeos = [];
+    const tops = {};
+    for (const side of [-1, 1]) {
+      const o = side * 2.65;
+      const B = [];
+      const T = [];
+      for (let i = 0; i <= n; i++) B.push(node(s0 + i * stp, o, 0.35));
+      for (let i = 0; i < n; i++) T.push(node(s0 + (i + 0.5) * stp, o, 7.2));
+      for (let i = 0; i < n; i++) {
+        tGeos.push(beam(B[i], B[i + 1], 0.4), beam(B[i], T[i], 0.26), beam(T[i], B[i + 1], 0.26));
+        if (i < n - 1) tGeos.push(beam(T[i], T[i + 1], 0.38));
+      }
+      tops[side] = T;
+    }
+    for (let i = 0; i < n; i++) {
+      tGeos.push(beam(tops[-1][i], tops[1][i], 0.22));
+      if (i < n - 1) tGeos.push(beam(tops[-1][i], tops[1][i + 1], 0.12));
+    }
+    const truss = new THREE.Mesh(mergeGeometries(tGeos), steelMat);
+    truss.castShadow = truss.receiveShadow = true;
+    scene.add(truss);
+  }
+
+  /* ---------- Tunnels: hill lid + bore + portals ---------- */
+  const boreMat = new THREE.MeshStandardMaterial({ color: 0x4a443d, roughness: 1, side: THREE.DoubleSide });
+  const tFloorMat = new THREE.MeshStandardMaterial({ color: 0x3a3631, roughness: 1 });
+  const faceMat = new THREE.MeshStandardMaterial({ color: 0x9c9384, emissive: 0x3b3731, roughness: 1, side: THREE.DoubleSide });
+  const ringMat = new THREE.MeshStandardMaterial({ color: 0xa59d90, roughness: 0.9 });
+  const tLampGeos = [];
+  for (const tn of tunnels) {
+    const path = tn.line.path;
+    const offsets = [];
+    for (let o = -LID_W; o <= LID_W + 0.01; o += 2) offsets.push(o);
+    const lidGeo = sweep(path, { s0: tn.sa, s1: tn.sb, step: 4 }, (s, p, nx, nz) => {
+      const prof = [[-LID_W - 2, lidY(p.x - nx * LID_W, p.z - nz * LID_W, LID_W) - 3]];
+      for (const o of offsets) prof.push([o, lidY(p.x + nx * o, p.z + nz * o, Math.abs(o))]);
+      prof.push([LID_W + 2, lidY(p.x + nx * LID_W, p.z + nz * LID_W, LID_W) - 3]);
+      return prof;
+    });
+    colorize(lidGeo);
+    const lid = new THREE.Mesh(lidGeo, terrainMat);
+    lid.castShadow = lid.receiveShadow = true;
+    scene.add(lid);
+
+    const arch = [[-TUNNEL_R, -0.3]];
+    for (let i = 0; i <= 10; i++) {
+      const a = Math.PI - (i / 10) * Math.PI;
+      arch.push([Math.cos(a) * TUNNEL_R, TUNNEL_WALL + Math.sin(a) * TUNNEL_R]);
+    }
+    arch.push([TUNNEL_R, -0.3]);
+    const bore = new THREE.Mesh(sweep(path, { s0: tn.sa - 0.3, s1: tn.sb + 0.3, step: 2 }, arch), boreMat);
+    bore.receiveShadow = true;
+    scene.add(bore);
+    scene.add(new THREE.Mesh(sweep(path, { s0: tn.sa - 0.3, s1: tn.sb + 0.3, step: 2 }, [[-TUNNEL_R, 0.012], [TUNNEL_R, 0.012]]), tFloorMat));
+    for (let s = tn.sa + 12; s < tn.sb - 6; s += 22) {
+      for (const side of [-1, 1]) tLampGeos.push(new THREE.BoxGeometry(0.15, 0.25, 0.7).translate(side * (TUNNEL_R - 0.15), TUNNEL_WALL - 0.4, 0).applyMatrix4(trackMatrix(path, s)));
+    }
+    for (const [s, out] of [[tn.sa, -1], [tn.sb, 1]]) {
+      const { p, n } = frameAt(path, s);
+      const shape = new THREE.Shape();
+      const top = offsets.map((o) => [o, lidY(p.x + n.x * o, p.z + n.z * o, Math.abs(o))]);
+      const bottom = offsets.map((o) => [o, Math.min(height(p.x + n.x * o, p.z + n.z * o) - 1, -0.9)]).reverse();
+      shape.moveTo(top[0][0], top[0][1]);
+      for (const [o, y] of top.slice(1)) shape.lineTo(o, y);
+      for (const [o, y] of bottom) shape.lineTo(o, y);
+      shape.holes.push(archShape(TUNNEL_R, TUNNEL_WALL, -0.6));
+      const face = new THREE.Mesh(new THREE.ShapeGeometry(shape, 6), faceMat);
+      face.applyMatrix4(trackMatrix(path, s));
+      scene.add(face);
+      const ringShape = archShape(TUNNEL_R + 1.1, TUNNEL_WALL, -0.6);
+      ringShape.holes.push(archShape(TUNNEL_R, TUNNEL_WALL, -0.6));
+      const ringGeo = new THREE.ExtrudeGeometry(ringShape, { depth: 0.9, bevelEnabled: false, curveSegments: 16 });
+      ringGeo.translate(0, 0, out > 0 ? 0 : -0.9);
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.applyMatrix4(trackMatrix(path, s));
+      ring.castShadow = ring.receiveShadow = true;
+      scene.add(ring);
+      // portal name plate
+      const plate = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 0.8), new THREE.MeshBasicMaterial({ map: signTexture(tn.name, { bg: '#3d3a36', fg: '#f1e7c9' }) }));
+      plate.applyMatrix4(new THREE.Matrix4().makeRotationY(out > 0 ? 0 : Math.PI).setPosition(0, TUNNEL_WALL + TUNNEL_R + 0.65, out > 0 ? 0.92 : -0.92));
+      plate.applyMatrix4(trackMatrix(path, s));
+      scene.add(plate);
+    }
+  }
+  if (tLampGeos.length) scene.add(new THREE.Mesh(mergeGeometries(tLampGeos), new THREE.MeshBasicMaterial({ color: 0xffd58a })));
+
+  const inTunnel = (line, s, pad = 0) => line.tunnels.some((t) => s > t.sa - pad && s < t.sb + pad);
+  const zoneAt = (line, s) => line.zones.find((z) => z.local(s) >= 0);
+
+  /* ---------- Overhead line (catenary) on the electrified main line ---------- */
+  {
+    const P = main.path;
+    const mastGeos = [];
+    const wireGeos = [];
+    const steel = new THREE.MeshStandardMaterial({ color: 0x7d838a, roughness: 0.5, metalness: 0.6 });
+    const wireMat = new THREE.MeshStandardMaterial({ color: 0x3b3027, roughness: 0.5, metalness: 0.5 });
+    const extent = (z) => {
+      let l = -3.8;
+      let r = 3.8;
+      for (const lane of z.lanes) {
+        l = Math.min(l, lane - 3.8);
+        r = Math.max(r, lane + 3.8);
+      }
+      const st = z.station;
+      if (st) {
+        for (const p of st.platforms) {
+          const o1 = p.island ? p.island + 3.8 : p.lane + p.side * (EDGE + PLATFORM_W + 0.8);
+          l = Math.min(l, o1);
+          r = Math.max(r, o1);
+        }
+      }
+      return [l, r];
+    };
+    for (let s = 0; s < P.length; s += 55) {
+      if (inTunnel(main, s, 6)) continue;
+      const M = trackMatrix(P, s);
+      const z = zoneAt(main, s);
+      if (z) {
+        const [l, r] = extent(z);
+        for (const o of [l, r]) mastGeos.push(new THREE.BoxGeometry(0.35, 7.6, 0.35).translate(o, 3.8, 0).applyMatrix4(M));
+        mastGeos.push(new THREE.BoxGeometry(r - l + 0.6, 0.35, 0.3).translate((l + r) / 2, 7.3, 0).applyMatrix4(M));
+        for (const lane of [0, ...z.lanes]) {
+          const off = lane * z.factor(s);
+          mastGeos.push(new THREE.BoxGeometry(0.05, 1.35, 0.05).translate(off, 6.6, 0).applyMatrix4(M));
+        }
+      } else {
+        mastGeos.push(new THREE.BoxGeometry(0.3, 7.4, 0.3).translate(-3.7, 3.7, 0).applyMatrix4(M));
+        mastGeos.push(new THREE.BoxGeometry(4.3, 0.12, 0.12).translate(-1.6, 6.95, 0).applyMatrix4(M));
+        mastGeos.push(beam(new THREE.Vector3(-3.6, 6.2, 0), new THREE.Vector3(0.2, 6.95, 0), 0.08).applyMatrix4(M));
+        mastGeos.push(new THREE.BoxGeometry(0.05, 1.0, 0.05).translate(0, 6.42, 0).applyMatrix4(M));
+      }
+    }
+    const wire = (path, y, closed) => sweep(path, { closed, step: 6 }, [[-0.025, y - 0.025], [0.025, y - 0.025], [0.025, y + 0.025], [-0.025, y + 0.025]]);
+    wireGeos.push(wire(P, 5.9, true), wire(P, 6.9, true));
+    for (const z of main.zones) for (const lane of z.lanes) wireGeos.push(wire(new LanePath(P, z, lane), 5.9, false), wire(new LanePath(P, z, lane), 6.9, false));
+    const masts = new THREE.Mesh(mergeGeometries(mastGeos), steel);
+    masts.castShadow = true;
+    scene.add(masts);
+    scene.add(new THREE.Mesh(mergeGeometries(wireGeos), wireMat));
+  }
+
+  /* ---------- Stations: platforms, canopies, lamps, signs, buildings ---------- */
+  const B = new BuildingBatch();
+  const occ = new Occupancy(MAP_SIZE, 2);
+  const platformMat = new THREE.MeshStandardMaterial({ color: 0xbdb7ad, roughness: 0.9 });
+  const edgeMat = new THREE.MeshStandardMaterial({ color: 0xf2c230, roughness: 0.7 });
+  const canopyMat = new THREE.MeshStandardMaterial({ color: 0x3f6f8f, roughness: 0.6, side: THREE.DoubleSide });
+  const bulbMat = nightify(new THREE.MeshStandardMaterial({ color: 0xd8d8d8, roughness: 0.4 }), 0xfff0c8, 2.2);
+  const postGeos = [];
+  const bulbGeos = [];
+  const benchGeos = [];
+  const platGeos = [];
+  const edgeGeos = [];
+  const canopyGeos = [];
+  const bridgeGeos = [];
+  for (const line of lines) {
+    const P = line.path;
+    for (const st of line.stations) {
+      if (st.shared) continue;
+      const big = st.kind === 'big';
+      const s0 = st.s - st.half;
+      const s1 = st.s + st.half;
+      for (const pl of st.platforms) {
+        const o0 = pl.lane + pl.side * EDGE;
+        const o1 = pl.island ? pl.island - EDGE : pl.lane + pl.side * (EDGE + PLATFORM_W);
+        const sg = Math.sign(o1 - o0);
+        platGeos.push(sweep(P, { s0, s1, step: 3 }, [[o0, 0], [o0, PLATFORM_Y], [o1, PLATFORM_Y], [o1, 0]]));
+        edgeGeos.push(sweep(P, { s0, s1, step: 3 }, [[o0 + sg * 0.05, PLATFORM_Y + 0.012], [o0 + sg * 0.45, PLATFORM_Y + 0.012]]));
+        if (pl.island) edgeGeos.push(sweep(P, { s0, s1, step: 3 }, [[o1 - 0.45, PLATFORM_Y + 0.012], [o1 - 0.05, PLATFORM_Y + 0.012]]));
+        const mid = (o0 + o1) / 2;
+        const ch = big ? st.half * 0.55 : st.half * 0.4;
+        canopyGeos.push(sweep(P, { s0: st.s - ch, s1: st.s + ch, step: 3 }, [[o0 + sg * 0.2, PLATFORM_Y + 3.6], [mid, PLATFORM_Y + 3.95], [o1 - sg * 0.2, PLATFORM_Y + 3.6]]));
+        for (let ds = -ch + 2; ds <= ch - 2; ds += 9) {
+          const M = trackMatrix(P, st.s + ds);
+          postGeos.push(new THREE.CylinderGeometry(0.12, 0.12, 3.8, 8).translate(mid, PLATFORM_Y + 1.9, 0).applyMatrix4(M));
+          bulbGeos.push(new THREE.BoxGeometry(0.6, 0.1, 0.5).translate(mid, PLATFORM_Y + 3.55, 0).applyMatrix4(M));
+          if (Math.abs(ds % 18) < 1) benchGeos.push(new THREE.BoxGeometry(0.5, 0.45, 2.0).translate(mid + sg * 0.9, PLATFORM_Y + 0.25, 0).applyMatrix4(M));
+        }
+        for (const ds of [-st.half + 6, -ch - 10, ch + 10, st.half - 6]) {
+          const M = trackMatrix(P, st.s + ds);
+          postGeos.push(new THREE.CylinderGeometry(0.08, 0.1, 5, 6).translate(mid, PLATFORM_Y + 2.5, 0).applyMatrix4(M));
+          bulbGeos.push(new THREE.BoxGeometry(0.9, 0.2, 0.45).translate(mid, PLATFORM_Y + 5.05, 0).applyMatrix4(M));
+        }
+        // station name boards hanging under the canopy, both directions
+        const tex = signTexture(st.name);
+        const signMat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide });
+        for (const ds of [-ch * 0.5, ch * 0.5]) {
+          const { p, t, n } = frameAt(P, st.s + ds);
+          const sign = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 1.0), signMat);
+          sign.position.set(p.x + n.x * mid, PLATFORM_Y + 2.85, p.z + n.z * mid);
+          sign.rotation.y = Math.atan2(t.x, t.z);
+          scene.add(sign);
+        }
+      }
+      // footbridge across all tracks at big stations
+      if (big) {
+        let l = 0;
+        let r = 0;
+        for (const pl of st.platforms) {
+          const o1 = pl.island ? pl.island - EDGE - 1 : pl.lane + pl.side * (EDGE + PLATFORM_W - 1);
+          l = Math.min(l, o1);
+          r = Math.max(r, o1);
+        }
+        l = Math.min(l, st.site.off * 0.6);
+        const M = trackMatrix(P, st.s + st.half * 0.62);
+        bridgeGeos.push(new THREE.BoxGeometry(r - l, 0.35, 3.2).translate((l + r) / 2, 7.6, 0).applyMatrix4(M));
+        bridgeGeos.push(new THREE.BoxGeometry(r - l, 2.6, 0.12).translate((l + r) / 2, 9.0, 1.55).applyMatrix4(M));
+        bridgeGeos.push(new THREE.BoxGeometry(r - l, 2.6, 0.12).translate((l + r) / 2, 9.0, -1.55).applyMatrix4(M));
+        bridgeGeos.push(new THREE.BoxGeometry(r - l + 0.4, 0.25, 3.6).translate((l + r) / 2, 10.4, 0).applyMatrix4(M));
+        for (const pl of st.platforms) {
+          const mid = pl.island ? (pl.lane + pl.side * EDGE + pl.island - EDGE) / 2 : pl.lane + pl.side * (EDGE + PLATFORM_W / 2);
+          bridgeGeos.push(new THREE.BoxGeometry(2.4, 7.6 - PLATFORM_Y, 3.2).translate(mid, PLATFORM_Y + (7.6 - PLATFORM_Y) / 2, -3.4).applyMatrix4(M));
+        }
+        bridgeGeos.push(new THREE.BoxGeometry(2.6, 7.6, 3.4).translate(l, 3.8, 0).applyMatrix4(M));
+      }
+      // station building, facing the tracks
+      const f = frameAt(P, st.s);
+      const sg = st.buildingSide;
+      const yaw = Math.atan2(-sg * f.n.x, -sg * f.n.z);
+      const y = Math.min(ground(st.site.x, st.site.z), 0.2);
+      const m = placeMatrix(st.site.x, y - 0.1, st.site.z, yaw);
+      stationBuilding(B, m, st, big);
+      const w = big ? 62 : 22;
+      occ.mark(st.site.x, st.site.z, yaw, w, st.site.depth + 14);
+    }
+  }
+  const addMerged = (geos, mat, cast = true) => {
+    if (!geos.length) return null;
+    const mesh = new THREE.Mesh(mergeGeometries(geos), mat);
+    mesh.castShadow = cast;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    return mesh;
+  };
+  addMerged(platGeos, platformMat);
+  addMerged(edgeGeos, edgeMat, false);
+  addMerged(canopyGeos, canopyMat);
+  addMerged(postGeos, new THREE.MeshStandardMaterial({ color: 0xe8e8e8, roughness: 0.5 }));
+  addMerged(bulbGeos, bulbMat, false);
+  addMerged(benchGeos, new THREE.MeshStandardMaterial({ color: 0x7a4a2a, roughness: 0.8 }));
+  addMerged(bridgeGeos, new THREE.MeshStandardMaterial({ color: 0x6f8fa6, roughness: 0.6, metalness: 0.3 }));
+
+  /* ---------- Roads, level crossings ---------- */
+  const crossings = [];
+  for (const road of roads) {
+    for (const line of lines) {
+      for (const hit of intersectPaths(line.path, road.path, 4)) {
+        const bad = zoneAt(line, hit.sa) || inTunnel(line, hit.sa, 30) || bridges.some((b) => b.line === line && hit.sa > b.s0 - 20 && hit.sa < b.s1 + 20);
+        if (bad) {
+          console.warn('Level crossing skipped (zone/tunnel/bridge):', road.name, line.name, Math.round(hit.x), Math.round(hit.z));
+          continue;
+        }
+        const c = { road, line, sRoad: hit.sb, sLine: hit.sa, x: hit.x, z: hit.z, sin: hit.sin };
+        crossings.push(c);
+        road.crossings.push(c);
+      }
+    }
+    road.y = (s) => {
+      let y = road.traffic ? 0.1 : 0.08;
+      const L = road.path.length;
+      for (const c of road.crossings) {
+        let ds = Math.abs(s - c.sRoad);
+        if (road.closed) ds = Math.min(ds, L - ds);
+        y = Math.max(y, 0.1 + 0.47 * smooth(26, 8, ds));
+      }
+      return y;
+    };
+  }
+  for (const line of lines) {
+    // points where a driver sounds the horn: tunnel mouths (both ends) and level crossings
+    line.hornPoints = [];
+    for (const t of line.tunnels) line.hornPoints.push({ s: t.sa, kind: 'tunnel', dir: 1 }, { s: t.sb, kind: 'tunnel', dir: -1 });
+    for (const c of crossings) if (c.line === line) line.hornPoints.push({ s: c.sLine, kind: 'crossing', dir: 0 });
+  }
+
+  /* ---------- Houses ---------- */
+  const villages = [];
+  for (const st of stations) {
+    if (st.kind === 'big' || st.shared) continue;
+    villages.push({ x: st.site.x, z: st.site.z, r: 170, n: 14 + Math.floor(rng() * 8) });
+  }
+  const houseCount = buildTown({
+    ground,
+    trackField,
+    roadField,
+    isWater,
+    occ,
+    batch: B,
+    rng,
+    roads,
+    towns: TOWNS,
+    villages,
+    stationSites: sites,
+  });
+  B.finish(scene);
+
+  /* ---------- Trees ---------- */
+  const pineTrunk = new THREE.CylinderGeometry(0.22, 0.32, 2.2, 6).translate(0, 1.1, 0);
+  const pineCrown = new THREE.ConeGeometry(2.1, 6.5, 7).translate(0, 2.2 + 3.0, 0);
+  const roundTrunk = new THREE.CylinderGeometry(0.28, 0.38, 2.8, 6).translate(0, 1.4, 0);
+  const roundCrown = new THREE.IcosahedronGeometry(2.6, 0).translate(0, 4.6, 0);
+  const palmTrunk = new THREE.CylinderGeometry(0.16, 0.26, 7, 6).translate(0, 3.5, 0);
+  const palmCrown = new THREE.ConeGeometry(2.6, 1.6, 7).translate(0, 7.4, 0);
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4a32, roughness: 1 });
+  const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true });
+  const pines = [];
+  const rounds = [];
+  const palms = [];
+  const R = HALF - 60;
+  for (let k = 0; k < 16000 && pines.length + rounds.length + palms.length < 5200; k++) {
+    const x = (rng() * 2 - 1) * R;
+    const z = (rng() * 2 - 1) * R;
+    const s = 0.75 + rng() * 0.85;
+    const rot = rng() * Math.PI * 2;
+    const type = rng();
+    if (trackField.dist(x, z) < 16) continue;
+    if (roadField.dist(x, z) < 8) continue;
+    if (Math.hypot(x - LAKE.x, z - LAKE.z) < LAKE.r + 12) continue;
+    if (riverField.dist(x, z) < 40) continue;
+    if (sites.some((st) => Math.hypot(st.x - x, st.z - z) < st.keep + 20)) continue;
+    if (occ.has(x, z) || occ.has(x + 3, z) || occ.has(x - 3, z) || occ.has(x, z + 3) || occ.has(x, z - 3)) continue;
+    const h = ground(x, z);
+    if (h > 175 || h < 0.2) continue;
+    const town = TOWNS.find((t) => Math.hypot(x - t.x, z - t.z) < t.r);
+    if (town && rng() < 0.6) continue;
+    const item = { x, y: h - 0.2, z, s, rot };
+    if (h > 40 || type < 0.45) pines.push(item);
+    else if (type < 0.58 && h < 20) palms.push(item);
+    else rounds.push(item);
+  }
+  const placeInstanced = (geo, mat, items, colorFn) => {
+    const mesh = new THREE.InstancedMesh(geo, mat, Math.max(1, items.length));
+    mesh.count = items.length;
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const v = new THREE.Vector3();
+    const sc = new THREE.Vector3();
+    items.forEach((it, i) => {
+      q.setFromEuler(e.set(0, it.rot, 0));
+      m.compose(v.set(it.x, it.y, it.z), q, sc.set(it.s, it.s, it.s));
+      mesh.setMatrixAt(i, m);
+      if (colorFn) mesh.setColorAt(i, colorFn(it, i));
+    });
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    return mesh;
+  };
+  const tc2 = new THREE.Color();
+  placeInstanced(pineTrunk, trunkMat, pines);
+  placeInstanced(pineCrown, crownMat, pines, () => tc2.setHSL(0.33 + rng() * 0.05, 0.45 + rng() * 0.15, 0.2 + rng() * 0.08));
+  placeInstanced(roundTrunk, trunkMat, rounds);
+  placeInstanced(roundCrown, crownMat, rounds, () => tc2.setHSL(0.22 + rng() * 0.1, 0.5 + rng() * 0.2, 0.3 + rng() * 0.1));
+  placeInstanced(palmTrunk, trunkMat, palms);
+  placeInstanced(palmCrown, crownMat, palms, () => tc2.setHSL(0.27 + rng() * 0.05, 0.55, 0.32 + rng() * 0.06));
+
+  /* ---------- Clouds ---------- */
+  const puffs = [];
+  for (let i = 0; i < 7; i++) {
+    const a = (i / 7) * Math.PI * 2;
+    const rr = i === 0 ? 0 : 16 + rng() * 6;
+    const g = new THREE.IcosahedronGeometry(i === 0 ? 22 : 12 + rng() * 6, 1);
+    g.translate(i === 0 ? 0 : Math.cos(a) * rr * 1.4, i === 0 ? 4 : rng() * 4 - 2, i === 0 ? 0 : Math.sin(a) * rr);
+    puffs.push(g);
+  }
+  const CLOUDS = 40;
+  const clouds = new THREE.InstancedMesh(mergeGeometries(puffs), new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true, transparent: true, opacity: 0.8, depthWrite: false }), CLOUDS);
+  {
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const v = new THREE.Vector3();
+    const sc = new THREE.Vector3();
+    for (let i = 0; i < CLOUDS; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = 200 + rng() * 1800;
+      const s = 0.6 + rng() * 1.1;
+      q.setFromEuler(e.set(0, rng() * Math.PI, 0));
+      m.compose(v.set(Math.cos(a) * r, 440 + rng() * 140, Math.sin(a) * r), q, sc.set(s, s * 0.45, s));
+      clouds.setMatrixAt(i, m);
+    }
+  }
+  scene.add(clouds);
+
+  return {
+    lines,
+    main,
+    mountain,
+    paths,
+    river,
+    roads,
+    crossings,
+    field: trackField,
+    roadField,
+    height,
+    ground,
+    isWater,
+    stations,
+    tunnels,
+    bridges,
+    clouds,
+    terrain,
+    towns: TOWNS,
+    houseCount,
+  };
+}
