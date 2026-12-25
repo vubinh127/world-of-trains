@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeGeometries, toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { nightify } from './night.js';
 import { smooth, beam, toNonIndexed } from './track.js';
 
@@ -12,6 +13,9 @@ export const RAIL = 0.6;
 export const FLOOR = 1.85; // interior floor
 const W = 3.0;
 const HW = W / 2;
+// faces meeting at less than this angle are shaded smooth (curved roofs, noses, wheels),
+// sharper edges (box corners) stay crisp
+const CREASE = 0.62;
 
 const BASE = {
   dark: 0x2a2c30,
@@ -32,6 +36,7 @@ const BASE = {
   coal: 0x161616,
   lampW: 0xfff6dc,
   lampR: 0xff2a1a,
+  lampY: 0xffa62b,
   screen: 0x3fb08e,
   door: 0x9aa3ab,
   black: 0x18191b,
@@ -97,6 +102,14 @@ export class Parts {
   box(color, w, h, d, x, y, z, group) {
     return this.add(new THREE.BoxGeometry(w, h, d).translate(x, y, z), color, group);
   }
+  /** Box with rounded edges and corners (radius r). */
+  rbox(color, w, h, d, x, y, z, r = 0.1, group) {
+    const rr = Math.min(r, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001);
+    return this.add(new RoundedBoxGeometry(w, h, d, 3, rr).translate(x, y, z), color, group);
+  }
+  sphere(color, r, x, y, z, { sx = 1, sy = 1, sz = 1, seg = 14 } = {}, group) {
+    return this.add(new THREE.SphereGeometry(r, seg, Math.max(6, seg >> 1)).scale(sx, sy, sz).translate(x, y, z), color, group);
+  }
   cyl(color, r1, r2, h, seg, axis, x, y, z, group) {
     const g = new THREE.CylinderGeometry(r1, r2, h, seg);
     if (axis === 'x') g.rotateZ(Math.PI / 2);
@@ -118,7 +131,17 @@ export class Parts {
         const f = xform(p.getZ(i), p.getY(i));
         p.setX(i, x0 + (p.getX(i) - x0) * f);
       }
-      g.computeVertexNormals();
+    }
+    return this.add(g, color, group);
+  }
+  /** Like side(), but the profile is extruded in `steps` slices so xform can round it in plan too. */
+  sideSteps(color, pts, width, steps, { xform, group } = {}) {
+    const g = new THREE.ExtrudeGeometry(shapeOf(pts), { depth: width, steps, bevelEnabled: false, curveSegments: 1 });
+    g.rotateY(-Math.PI / 2);
+    g.translate(width / 2, 0, 0);
+    if (xform) {
+      const p = g.attributes.position;
+      for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) * xform(p.getZ(i), p.getY(i), p.getX(i) / (width / 2)));
     }
     return this.add(g, color, group);
   }
@@ -134,7 +157,7 @@ export class Parts {
     const groups = {};
     const col = new THREE.Color();
     for (const it of this.items) {
-      const g = it.geo.clone();
+      const g = toCreasedNormals(it.geo.clone(), CREASE, 1e-3);
       col.set(pal[it.color] ?? it.color);
       const n = g.attributes.position.count;
       const arr = new Float32Array(n * 3);
@@ -236,10 +259,10 @@ function interior(P, L, { windows, winW, sillY = 2.75, topY = 3.6, ceilY = 4.1, 
   return seats;
 }
 
-function windowRow(P, L, { count, winW, gap, y = 3.17, h = 0.85, x = HW, frame = 'frameW', z0 = 0 }) {
+function windowRow(P, L, { count, winW, gap, y = 3.17, h = 0.85, x = HW, frame = 'frameW', z0 = 0, at = null }) {
   const total = count * winW + (count - 1) * gap;
-  const centers = [];
-  for (let i = 0; i < count; i++) centers.push(z0 - total / 2 + winW / 2 + i * (winW + gap));
+  const centers = at ? at.slice() : [];
+  if (!at) for (let i = 0; i < count; i++) centers.push(z0 - total / 2 + winW / 2 + i * (winW + gap));
   for (const s of [-1, 1]) {
     for (const zc of centers) {
       // a frame around the opening (not a plate: from inside we look through it)
@@ -679,6 +702,97 @@ export function buildDMU({ cab = true } = {}) {
     eye: new THREE.Vector3(0, 3.42, H - 1.35),
     lights: [new THREE.Vector3(-0.85, 2.32, H + 0.2), new THREE.Vector3(0.85, 2.32, H + 0.2)],
   };
+}
+
+/* ================================================================== */
+/* Metro / electric multiple unit                                     */
+/* ================================================================== */
+/**
+ * Light metro car (third rail) or suburban EMU car (pantograph on the cab cars).
+ * cab: true -> driving car with a rounded nose at +z.
+ */
+export function buildMetroCar({ cab = true, panto = false } = {}) {
+  const P = new Parts();
+  const L = 19.5;
+  const H = L / 2;
+  const bottom = 1.3;
+  const crown = 4.12;
+  // plan and roof rounding: narrower towards the roof, nose tapers in plan
+  const roofRound = (y) => 1 - 0.2 * smooth(3.55, crown, y);
+  if (cab) {
+    const nose = [[H, bottom], [H + 0.05, 2.3], ...qb([H + 0.05, 2.3], [H + 0.28, 2.9], [H - 0.15, 3.5], 6)];
+    const shield = qb([H - 0.15, 3.5], [H - 0.5, 4.08], [H - 1.5, crown], 7);
+    const pts = [[-H, bottom], ...nose, ...shield, [-H, crown]];
+    const xform = (z, y, u) => {
+      let f = roofRound(y) * (1 - 0.1 * smooth(H - 1.8, H + 0.3, z));
+      // round off the front corners in plan
+      const k = smooth(H - 0.9, H + 0.3, z);
+      f *= 1 - 0.07 * k * Math.abs(u) ** 6;
+      return f;
+    };
+    P.sideSteps('body', pts, W - 0.1, 1, { xform });
+    P.sideSteps('glass', sliver(shield.slice(0, 6), 0.02, 0.06), W - 0.1, 1, { xform: (z, y, u) => xform(z, y, u) * 0.985, group: 'glass' });
+    // destination display above the windscreen, lights, coupler fairing
+    P.box('black', 1.5, 0.26, 0.04, 0, 3.86, H - 0.66, 'paint');
+    P.box('lampY', 1.3, 0.16, 0.02, 0, 3.86, H - 0.63, 'lamp');
+    for (const sx of [-0.92, 0.92]) {
+      P.rbox('lampW', 0.36, 0.16, 0.06, sx, 2.28, H + 0.04, 0.05, 'lamp');
+      P.rbox('lampR', 0.2, 0.12, 0.06, sx * 1.12, 2.55, H + 0.0, 0.04, 'lamp');
+    }
+    P.box('stripe', W - 0.3, 0.26, 0.02, 0, 1.95, H + 0.06);
+    P.rbox('dark', 2.3, 0.4, 0.5, 0, 1.35, H - 0.1, 0.12);
+    for (const s of [-1, 1]) P.box('glass', 0.02, 0.62, 0.7, s * (HW - 0.05 + 0.01), 3.18, H - 1.5, 'glass');
+  } else {
+    const sec = coachSection(bottom, 3.55, crown, [1.24, 3.9]).map(([x, y]) => [x * (W - 0.1) / W, y]);
+    P.section('body', sec, L - 0.3);
+    P.box('dark', 1.4, 2.45, 0.42, 0, 2.9, H + 0.12);
+  }
+  P.box('dark', 1.4, 2.45, 0.42, 0, 2.9, -H - 0.12);
+  // doors: three double-leaf doors per side, windows between them
+  const doors = cab ? [-H + 2.2, -1.2, H - 4.4] : [-H + 2.6, 0, H - 2.6];
+  for (const z of doors) {
+    for (const s of [-1, 1]) {
+      const x = s * (HW - 0.05);
+      P.box('body2', 0.02, 2.0, 1.5, x + s * 0.004, 2.42, z);
+      for (const dz of [-0.36, 0.36]) P.box('glass', 0.024, 0.95, 0.5, x + s * 0.012, 2.95, z + dz, 'window');
+      P.box('dark', 0.026, 2.0, 0.03, x + s * 0.014, 2.42, z);
+    }
+  }
+  const zMin = cab ? -H + 0.6 : -H + 0.6;
+  const zMax = cab ? H - 2.6 : H - 0.6;
+  const win = [];
+  const edges = [zMin, ...doors.flatMap((z) => [z - 0.95, z + 0.95]), zMax].sort((a, b) => a - b);
+  for (let i = 0; i < edges.length; i += 2) {
+    const a = edges[i];
+    const b = edges[i + 1];
+    const n = Math.max(0, Math.round((b - a) / 2.0));
+    for (let k = 0; k < n; k++) win.push(a + ((k + 0.5) * (b - a)) / n);
+  }
+  const winW = 1.55;
+  windowRow(P, L, { count: win.length, winW, gap: 0, y: 2.98, h: 0.95, x: HW - 0.05, frame: 'black', at: win });
+  for (const s of [-1, 1]) {
+    P.box('stripe', 0.014, 0.18, L - 0.6, s * (HW - 0.05 + 0.007), 2.2, 0);
+    P.box('stripe', 0.014, 0.06, L - 0.6, s * (HW - 0.05 + 0.007), 3.62, 0);
+  }
+  // roof: air conditioners, pantograph (EMU)
+  for (const z of [-H / 2, H / 2]) P.rbox('roofeq', 1.7, 0.32, 2.6, 0, crown + 0.06, cab ? z - 1 : z, 0.12);
+  if (panto && cab) pantograph(P, -H + 4.5);
+  // underframe, skirts, bogies, third-rail shoes
+  P.box('frame', 2.6, 0.28, L - 6.5, 0, 1.26, 0);
+  for (const z of [-3, 3]) P.rbox('dark', 2.2, 0.55, 2.4, 0, 1.12, z, 0.08);
+  for (const s of [-1, 1]) P.box('body2', 0.03, 0.32, L - 7, s * 1.36, 1.2, 0);
+  const bo = H - 3.1;
+  bogie(P, -bo, { r: 0.42, wb: 2.2 });
+  bogie(P, bo, { r: 0.42, wb: 2.2 });
+  if (!panto) for (const z of [-bo, bo]) P.box('dark', 0.5, 0.08, 0.35, 1.35, RAIL + 0.08, z);
+  const seats = interior(P, L, { windows: win, winW, zMin, zMax, sillY: 2.5, topY: 3.46, ceilY: 3.9, wall: 1.36, seatPitch: 1.15 });
+  const out = { kind: cab ? 'cab' : 'coach', L, bogie: bo, parts: P, seats };
+  if (cab) {
+    cabInterior(P, { zBack: H - 2.4, zFront: H - 0.25, dashZ: H - 0.6, dashTop: 2.85, wall: 1.3, ceil: 3.95, seatZ: H - 1.6 });
+    out.eye = new THREE.Vector3(0, 3.35, H - 1.4);
+    out.lights = [new THREE.Vector3(-0.92, 2.28, H + 0.2), new THREE.Vector3(0.92, 2.28, H + 0.2)];
+  }
+  return out;
 }
 
 /* ================================================================== */

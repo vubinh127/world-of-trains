@@ -118,7 +118,7 @@ export class Minimap {
       ctx.stroke();
     }
     for (const st of W.stations) {
-      if (st.shared) continue;
+      if (st.shared || st.twin) continue;
       const big = st.kind === 'big';
       ctx.fillStyle = '#ffffff';
       ctx.strokeStyle = '#1f4f8f';
@@ -149,7 +149,7 @@ export class Minimap {
       ctx.beginPath();
       const n = Math.max(2, Math.ceil(t.len / 6));
       for (let i = 0; i <= n; i++) {
-        t.sampleTrack(t.s - t.dir * (t.len * i) / n, q);
+        t.samplePoint((t.len * i) / n, q);
         i === 0 ? ctx.moveTo(this.toPx(q.x), this.toPx(q.z)) : ctx.lineTo(this.toPx(q.x), this.toPx(q.z));
       }
       ctx.stroke();

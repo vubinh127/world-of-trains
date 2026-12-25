@@ -9,13 +9,37 @@
  */
 const RAIL_LENGTH = 25;
 
+/*
+ * Real recordings (public/sounds, see CREDITS.md there). Each one replaces its synthesized
+ * counterpart once it has loaded and decoded; until then (or if a browser can't decode it)
+ * the procedural sound is used.
+ */
+const SAMPLES = {
+  'horn-diesel': 'horn-diesel.ogg',
+  'horn-electric': 'horn-electric.ogg',
+  'horn-hs': 'horn-hs.wav',
+  'horn-metro': 'horn-metro.wav',
+  'horn-dmu': 'horn-dmu.ogg',
+  'horn-steam': 'horn-steam.ogg',
+  rolling: 'rolling.ogg',
+  diesel: 'diesel-engine.ogg',
+  steam: 'steam-chuff.ogg',
+};
+
+/*
+ * Air horns: each bell is a vibrating diaphragm driving a flared trumpet, so the tone is a buzzy,
+ * harmonic-rich wave (soft-clipped sawtooth), coloured by the bell's resonances (formants),
+ * with a little breath noise. Pitch rises into the note as the diaphragm seats and sags as the
+ * air is cut. Several bells are slightly out of tune with each other, which gives the beat.
+ * notes: chords per pattern step index, buzz: overdrive, formants: bell resonances (Hz).
+ */
 const HORNS = {
-  // [frequencies], waveform, lowpass, vibrato depth
-  electric: { notes: [[370, 466], [311, 392]], wave: 'sawtooth', lp: 2200, vib: 0.004 },
-  hs: { notes: [[659, 830], [554, 698]], wave: 'square', lp: 2600, vib: 0.003 },
-  diesel: { notes: [[255, 311, 370, 440, 622]], wave: 'sawtooth', lp: 1800, vib: 0.003 },
-  dmu: { notes: [[349, 440], [294, 370]], wave: 'sawtooth', lp: 2000, vib: 0.004 },
-  steam: { notes: [[523, 659, 784]], wave: 'triangle', lp: 3200, vib: 0.008, steam: true },
+  electric: { notes: [[370, 466], [311, 392]], lp: 3600, buzz: 2.2, formants: [850, 2100], vib: 0.0025, level: 1 },
+  hs: { notes: [[659, 830], [554, 698]], lp: 4200, buzz: 1.6, formants: [1300, 2900], vib: 0.002, level: 0.85 },
+  diesel: { notes: [[262, 311, 370, 415, 523]], lp: 3200, buzz: 3.0, formants: [700, 1750], vib: 0.002, level: 1.1 },
+  dmu: { notes: [[349, 440], [294, 370]], lp: 3400, buzz: 2.0, formants: [900, 2300], vib: 0.0025, level: 0.9 },
+  metro: { notes: [[523, 659], [440, 554]], lp: 3800, buzz: 1.2, formants: [1400, 3100], vib: 0.002, level: 0.7 },
+  steam: { notes: [[523, 659, 784]], lp: 5200, buzz: 0.6, formants: [1500, 3000], vib: 0.006, level: 0.9, steam: true },
 };
 
 // pattern: list of [note index, duration] with 0.18 s gaps
@@ -205,6 +229,10 @@ export class TrainAudio {
     this.loop(brown, exhF, exhG, this.dieselAM);
     for (const o of [this.diesel, this.diesel2, this.dieselLfo]) o.start();
 
+    // soft-clip curves for the horn bells (index = drive)
+    this.shapers = {};
+    this.loadSamples();
+
     // short buffers for clacks / chuffs
     this.click = ctx.createBuffer(1, Math.floor(sr * 0.08), sr);
     {
@@ -222,36 +250,34 @@ export class TrainAudio {
   }
 
   /* ---------- one-shot sounds ---------- */
+  /**
+   * A wheel hitting a rail joint: a hard metallic impact (noise burst through the resonances of
+   * the wheel and rail), a dull low knock from the sleeper/ballast, and a short ring of the rail.
+   */
   clack(time, vol) {
     const ctx = this.ctx;
-    const src = ctx.createBufferSource();
-    src.buffer = this.click;
-    src.playbackRate.value = 0.8 + Math.random() * 0.4;
-    const f = this.filter('bandpass', 1700 + Math.random() * 900, 1.6);
-    const g = this.gain(vol * 1.3);
-    src.connect(f).connect(g).connect(this.tone);
-    src.start(time);
-    // the thump of the wheel dropping into the joint gap
-    const o = ctx.createOscillator();
-    o.frequency.setValueAtTime(95 + Math.random() * 20, time);
-    o.frequency.exponentialRampToValueAtTime(38, time + 0.1);
-    const og = ctx.createGain();
-    og.gain.setValueAtTime(0.0001, time);
-    og.gain.exponentialRampToValueAtTime(vol * 1.1, time + 0.004);
-    og.gain.exponentialRampToValueAtTime(0.0001, time + 0.14);
-    o.connect(og).connect(this.tone);
-    o.start(time);
-    o.stop(time + 0.16);
-    // faint metallic ring of the rail
+    const rate = 0.85 + Math.random() * 0.3;
+    const hit = (freq, Q, level, pr = rate) => {
+      const src = ctx.createBufferSource();
+      src.buffer = this.click;
+      src.playbackRate.value = pr;
+      const f = this.filter('bandpass', freq, Q);
+      const g = this.gain(vol * level);
+      src.connect(f).connect(g).connect(this.tone);
+      src.start(time);
+    };
+    hit(520 + Math.random() * 120, 4, 2.2); // wheel tyre resonance
+    hit(1900 + Math.random() * 700, 2.5, 0.9); // steel on steel
+    hit(140 + Math.random() * 30, 1.2, 3.2, rate * 0.5); // knock into the sleeper
     const r = ctx.createOscillator();
-    r.type = 'sine';
-    r.frequency.value = 2900 + Math.random() * 500;
+    r.type = 'triangle';
+    r.frequency.value = 1150 + Math.random() * 300;
     const rg = ctx.createGain();
-    rg.gain.setValueAtTime(vol * 0.05, time);
-    rg.gain.exponentialRampToValueAtTime(0.0001, time + 0.09);
+    rg.gain.setValueAtTime(vol * 0.035, time);
+    rg.gain.exponentialRampToValueAtTime(0.0001, time + 0.16);
     r.connect(rg).connect(this.tone);
     r.start(time);
-    r.stop(time + 0.1);
+    r.stop(time + 0.18);
   }
 
   chuff(time, vol, rate) {
@@ -278,60 +304,268 @@ export class TrainAudio {
     src.stop(time + len + 0.05);
   }
 
-  /** A horn or whistle. type: train type, pattern: see PATTERNS, far: 0..1 distance muffling. */
-  horn(type = 'electric', pattern = 'long', vol = 1, far = 0) {
+  /* ---------- recorded sounds ---------- */
+  loadSamples() {
+    this.samples = {};
+    this.loops = {};
+    const base = (import.meta.env && import.meta.env.BASE_URL) || '/';
+    for (const [key, file] of Object.entries(SAMPLES)) {
+      fetch(`${base}sounds/${file}`)
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status))))
+        .then((b) => this.ctx.decodeAudioData(b))
+        .then((buf) => {
+          const smp = { buf };
+          if (key.startsWith('horn')) smp.blast = this.findBlast(buf);
+          this.samples[key] = smp;
+          if (!key.startsWith('horn')) this.startLoop(key, buf);
+        })
+        .catch((e) => console.warn('sound not available, using the synthesized one:', file, e.message));
+    }
+  }
+
+  /**
+   * Where is the horn blast in a recording? The longest stretch where the level stays high:
+   * play from just before it, loop inside it (between zero crossings) for long blasts.
+   */
+  findBlast(buf) {
+    const d = buf.getChannelData(0);
+    const sr = buf.sampleRate;
+    const win = Math.floor(sr * 0.02);
+    const rms = [];
+    for (let i = 0; i + win <= d.length; i += win) {
+      let a = 0;
+      for (let k = i; k < i + win; k++) a += d[k] * d[k];
+      rms.push(Math.sqrt(a / win));
+    }
+    const peak = Math.max(...rms) || 1;
+    let best = [0, rms.length - 1];
+    let run = -1;
+    for (let i = 0; i <= rms.length; i++) {
+      const on = i < rms.length && rms[i] > peak * 0.3;
+      if (on && run < 0) run = i;
+      if (!on && run >= 0) {
+        if (i - run > best[1] - best[0] || best[0] === 0) best = [run, i - 1];
+        run = -1;
+      }
+    }
+    const t0 = (best[0] * win) / sr;
+    const t1 = ((best[1] + 1) * win) / sr;
+    const zero = (t) => {
+      let i = Math.floor(t * sr);
+      while (i < d.length - 1 && !(d[i] <= 0 && d[i + 1] > 0)) i++;
+      return i / sr;
+    };
+    const len = t1 - t0;
+    const blast = { start: Math.max(0, t0 - 0.04), end: Math.min(buf.duration, t1 + 0.25), gain: 0.9 / peak };
+    if (len > 0.9) {
+      blast.loopStart = zero(t0 + Math.min(0.35, len * 0.25));
+      blast.loopEnd = zero(t1 - Math.min(0.3, len * 0.2));
+    }
+    return blast;
+  }
+
+  startLoop(key, buf) {
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const g = this.gain(0);
+    src.connect(g).connect(this.tone);
+    src.start(0, Math.random() * buf.duration);
+    this.loops[key] = { src, g };
+  }
+
+  /** A blast pattern played from a real horn recording. */
+  sampleHorn(S, type, steps, vol, far, delay, doppler) {
+    const ctx = this.ctx;
+    const B = S.blast;
+    const out = this.filter('lowpass', 9000 * (1 - far * 0.75), 0.5);
+    const bus = this.gain(1);
+    out.connect(bus);
+    bus.connect(this.master);
+    const send = this.gain(0.22 + 0.4 * far);
+    bus.connect(send).connect(this.reverb);
+    const echo = ctx.createDelay(2);
+    echo.delayTime.value = 0.45 + far * 0.5 + Math.random() * 0.2;
+    const echoF = this.filter('lowpass', 1400, 0.5);
+    const echoG = this.gain(0.1 + 0.16 * far);
+    bus.connect(echo).connect(echoF).connect(echoG).connect(this.master);
+    let t = ctx.currentTime + 0.03 + Math.min(1.5, delay);
+    const level = 0.55 * vol * B.gain;
+    const natural = B.end - B.start;
+    for (const [ni, dur] of steps) {
+      const src = ctx.createBufferSource();
+      src.buffer = S.buf;
+      // the second note of a two-tone pattern: same horn, a step lower
+      src.playbackRate.value = doppler * (ni ? 0.84 : 1);
+      const g = ctx.createGain();
+      src.connect(g).connect(out);
+      const rel = type === 'steam' ? 0.3 : 0.18;
+      let len = dur;
+      if (B.loopStart !== undefined && dur > natural - 0.3) {
+        src.loop = true;
+        src.loopStart = B.loopStart;
+        src.loopEnd = B.loopEnd;
+      } else len = Math.min(dur, natural);
+      g.gain.setValueAtTime(level, t);
+      g.gain.setValueAtTime(level, t + len);
+      g.gain.linearRampToValueAtTime(0, t + len + rel);
+      src.start(t, B.start);
+      src.stop(t + len + rel + 0.05);
+      t += len + 0.2;
+    }
+  }
+
+  shaper(drive) {
+    const k = Math.round(drive * 10) / 10;
+    if (this.shapers[k]) return this.shapers[k];
+    const n = 1024;
+    const curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const x = (i / (n - 1)) * 2 - 1;
+      curve[i] = Math.tanh(x * (1 + k)) / Math.tanh(1 + k);
+    }
+    return (this.shapers[k] = curve);
+  }
+
+  /**
+   * A horn or whistle. type: train type, pattern: see PATTERNS, far: 0..1 distance muffling,
+   * opts.delay: seconds for the sound to travel to the listener, opts.doppler: pitch factor.
+   */
+  horn(type = 'electric', pattern = 'long', vol = 1, far = 0, { delay = 0, doppler = 1 } = {}) {
     if (!this.ready || vol < 0.01) return;
     const ctx = this.ctx;
     const H = HORNS[type] || HORNS.electric;
     const steps = PATTERNS[pattern] || PATTERNS.long;
-    const out = this.filter('lowpass', H.lp * (1 - far * 0.75), 0.6);
+    const S = this.samples && this.samples['horn-' + type];
+    if (S) return this.sampleHorn(S, type, steps, vol, far, delay, doppler);
+    // air absorbs the highs over distance; a hill/building echo comes back later and duller
+    const out = this.filter('lowpass', H.lp * (1 - far * 0.7), 0.5);
+    const hp = this.filter('highpass', H.steam ? 300 : 160, 0.7);
+    out.connect(hp);
     const bus = this.gain(1);
-    out.connect(bus);
+    hp.connect(bus);
     bus.connect(this.master);
-    const send = this.gain(0.35);
+    const send = this.gain(0.22 + 0.4 * far);
     bus.connect(send).connect(this.reverb);
-    let t = ctx.currentTime + 0.03;
-    const peak = 0.075 * vol;
+    const echo = ctx.createDelay(2);
+    echo.delayTime.value = 0.45 + far * 0.5 + Math.random() * 0.2;
+    const echoF = this.filter('lowpass', 1400, 0.5);
+    const echoG = this.gain(0.1 + 0.16 * far);
+    bus.connect(echo).connect(echoF).connect(echoG).connect(this.master);
+    // bell resonances
+    let colour = out;
+    for (const f of H.formants) {
+      const pk = ctx.createBiquadFilter();
+      pk.type = 'peaking';
+      pk.frequency.value = f;
+      pk.Q.value = 1.6;
+      pk.gain.value = 7;
+      pk.connect(colour);
+      colour = pk;
+    }
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = this.shaper(H.buzz);
+    shaper.oversample = '2x';
+    shaper.connect(colour);
+
+    let t = ctx.currentTime + 0.03 + Math.min(1.5, delay);
+    const peak = 0.06 * vol * H.level;
+    const att = H.steam ? 0.14 : 0.07;
+    const rel = H.steam ? 0.3 : 0.2;
     for (const [ni, dur] of steps) {
       const notes = H.notes[Math.min(ni, H.notes.length - 1)];
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0, t);
-      g.gain.linearRampToValueAtTime(peak / Math.sqrt(notes.length), t + (H.steam ? 0.12 : 0.05));
-      g.gain.setValueAtTime(peak / Math.sqrt(notes.length), t + dur);
-      g.gain.linearRampToValueAtTime(0, t + dur + (H.steam ? 0.25 : 0.12));
-      g.connect(out);
-      for (const f of notes) {
-        const o = ctx.createOscillator();
-        o.type = H.wave;
-        // reeds "bend" into pitch at the start, like a real air horn / whistle
-        o.frequency.setValueAtTime(f * (H.steam ? 0.9 : 0.96), t);
-        o.frequency.exponentialRampToValueAtTime(f, t + (H.steam ? 0.25 : 0.09));
-        const vib = ctx.createOscillator();
-        vib.frequency.value = 5 + Math.random() * 2;
-        const vg = this.gain(f * H.vib);
-        vib.connect(vg).connect(o.frequency);
-        o.detune.value = (Math.random() - 0.5) * 12;
-        o.connect(g);
-        o.start(t);
-        o.stop(t + dur + 0.4);
-        vib.start(t);
-        vib.stop(t + dur + 0.4);
-      }
-      if (H.steam) {
-        // breathy steam in the whistle
+      // envelope before the shaper: the attack and release are softer AND less buzzy, like real air pressure
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0, t);
+      env.gain.linearRampToValueAtTime(0.9, t + att);
+      env.gain.setValueAtTime(0.9, t + dur);
+      env.gain.linearRampToValueAtTime(0, t + dur + rel);
+      // small fast flutter of the diaphragm
+      const flut = ctx.createOscillator();
+      flut.frequency.value = 7 + Math.random() * 5;
+      const flutG = this.gain(0.035);
+      flut.connect(flutG).connect(env.gain);
+      flut.start(t);
+      flut.stop(t + dur + rel + 0.1);
+      const post = this.gain(peak / Math.sqrt(notes.length));
+      env.connect(shaper);
+      shaper.connect(post);
+      post.connect(colour);
+      const voices = H.steam ? 1 : 2;
+      for (const f0 of notes) {
+        const f = f0 * doppler;
+        for (let v = 0; v < voices; v++) {
+          const o = ctx.createOscillator();
+          o.type = H.steam ? 'triangle' : 'sawtooth';
+          const det = voices > 1 ? (v ? 1.005 : 0.996) : 1;
+          o.frequency.setValueAtTime(f * det * (H.steam ? 0.9 : 0.94), t);
+          o.frequency.exponentialRampToValueAtTime(f * det, t + (H.steam ? 0.25 : 0.1));
+          o.frequency.setValueAtTime(f * det, t + dur);
+          o.frequency.exponentialRampToValueAtTime(f * det * (H.steam ? 0.97 : 0.95), t + dur + rel);
+          const vib = ctx.createOscillator();
+          vib.frequency.value = 4.5 + Math.random() * 2;
+          const vg = this.gain(f * H.vib);
+          vib.connect(vg).connect(o.frequency);
+          const og = this.gain(1 / (voices * Math.sqrt(notes.length)));
+          o.connect(og).connect(env);
+          o.start(t);
+          o.stop(t + dur + rel + 0.05);
+          vib.start(t);
+          vib.stop(t + dur + rel + 0.05);
+        }
+        // breath of air through each bell
         const src = ctx.createBufferSource();
         src.buffer = this.white;
-        const bf = this.filter('bandpass', 1600, 1.2);
-        const ng = ctx.createGain();
-        ng.gain.setValueAtTime(0, t);
-        ng.gain.linearRampToValueAtTime(peak * 0.5, t + 0.08);
-        ng.gain.setValueAtTime(peak * 0.5, t + dur);
-        ng.gain.linearRampToValueAtTime(0, t + dur + 0.3);
-        src.connect(bf).connect(ng).connect(out);
-        src.start(t);
-        src.stop(t + dur + 0.35);
+        const bf = this.filter('bandpass', Math.min(6000, f * (H.steam ? 2 : 3)), H.steam ? 1.5 : 4);
+        const ng = this.gain(H.steam ? 0.7 : 0.12);
+        src.connect(bf).connect(ng).connect(env);
+        src.start(t, Math.random());
+        src.stop(t + dur + rel + 0.05);
       }
       t += dur + 0.2;
+    }
+  }
+
+  /** Flying-saucer sounds: a falling warble that settles into a hum, or a rising whoosh. */
+  ufo(kind, vol = 0.5) {
+    if (!this.ready || vol < 0.01) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime + 0.02;
+    const leave = kind === 'leave';
+    const dur = leave ? 1.2 : 2.4;
+    const o = ctx.createOscillator();
+    o.type = 'sine';
+    const o2 = ctx.createOscillator();
+    o2.type = 'triangle';
+    const lfo = ctx.createOscillator();
+    lfo.frequency.value = leave ? 16 : 7;
+    const lg = this.gain(leave ? 140 : 45);
+    lfo.connect(lg);
+    lg.connect(o.frequency);
+    lg.connect(o2.frequency);
+    for (const [osc, k] of [[o, 1], [o2, 1.503]]) {
+      if (leave) {
+        osc.frequency.setValueAtTime(380 * k, t);
+        osc.frequency.exponentialRampToValueAtTime(2600 * k, t + dur);
+      } else {
+        osc.frequency.setValueAtTime(1500 * k, t);
+        osc.frequency.exponentialRampToValueAtTime(260 * k, t + 0.45);
+      }
+    }
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.045 * vol, t + 0.06);
+    g.gain.setValueAtTime(0.045 * vol, t + dur - 0.35);
+    g.gain.linearRampToValueAtTime(0, t + dur);
+    const g2 = this.gain(0.4);
+    o.connect(g);
+    o2.connect(g2).connect(g);
+    g.connect(this.master);
+    const send = this.gain(0.5);
+    g.connect(send).connect(this.reverb);
+    for (const n of [o, o2, lfo]) {
+      n.start(t);
+      n.stop(t + dur + 0.05);
     }
   }
 
@@ -365,7 +599,7 @@ export class TrainAudio {
       const g = carGain(i);
       const b = car.def.bogie;
       for (const off of [-b - 1.25, -b + 1.25, b - 1.25, b + 1.25]) {
-        const pos = train.s - train.dir * (car.center + off);
+        const pos = train.odo - (car.center + off);
         const idx = Math.floor(pos / RAIL_LENGTH);
         const prev = st[k];
         st[k] = idx;
@@ -373,8 +607,8 @@ export class TrainAudio {
         if (prev === undefined || prev === idx || v < 1.5 || g < 0.01 || Math.abs(prev - idx) > 1) continue;
         const sp = Math.min(1, v / 30);
         // how long ago the axle crossed the joint
-        const ago = Math.min(0.03, Math.abs(pos - (train.dir > 0 ? idx : prev) * RAIL_LENGTH) / v);
-        this.clack(now - ago + Math.random() * 0.004, g * (0.3 + 0.55 * sp));
+        const ago = Math.min(0.03, Math.abs(pos - idx * RAIL_LENGTH) / v);
+        this.clack(now - ago + Math.random() * 0.004, g * (0.3 + 0.55 * sp) * (this.loops && this.loops.rolling ? 0.35 : 1));
       }
     });
   }
@@ -392,9 +626,16 @@ export class TrainAudio {
     const moving = Math.min(1, speed / 2);
     const boost = tunnel ? 1.9 : 1;
 
-    this.rumbleG.gain.setTargetAtTime(vol * (0.1 + 0.7 * sp) * moving * boost, t, 0.25);
+    const L = this.loops || {};
+    // recorded wheels on rail: the recording speeds up and gets louder with the train
+    const synthBed = L.rolling ? 0.25 : 1;
+    if (L.rolling) {
+      L.rolling.src.playbackRate.setTargetAtTime(0.55 + 0.55 * Math.min(1.2, sp), t, 0.4);
+      L.rolling.g.gain.setTargetAtTime(vol * (0.15 + 1.1 * Math.min(1, sp)) * moving * boost, t, 0.3);
+    }
+    this.rumbleG.gain.setTargetAtTime(vol * (0.1 + 0.7 * sp) * moving * boost * synthBed, t, 0.25);
     this.rumbleF.frequency.setTargetAtTime(90 + 240 * sp + (tunnel ? 100 : 0), t, 0.3);
-    this.roarG.gain.setTargetAtTime(vol * 0.32 * sp * sp * moving * boost, t, 0.3);
+    this.roarG.gain.setTargetAtTime(vol * 0.32 * sp * sp * moving * boost * synthBed, t, 0.3);
     this.roarF.frequency.setTargetAtTime(420 + 520 * sp, t, 0.4);
     this.windG.gain.setTargetAtTime(vol * 0.16 * sp * sp * sp * (muffle ? 0.4 : 1) * boost, t, 0.4);
     this.wet.gain.setTargetAtTime(tunnel ? 0.75 : 0.1, t, 0.3);
@@ -408,9 +649,9 @@ export class TrainAudio {
     // engines
     const load = Math.max(0, Math.min(1, accel / 0.5));
     const ev = vol * engine;
-    const electric = type === 'electric' || type === 'hs';
+    const electric = type === 'electric' || type === 'hs' || type === 'metro';
     if (electric) {
-      const base = (type === 'hs' ? 42 : 34) * Math.max(0.05, speed);
+      const base = (type === 'hs' ? 42 : type === 'metro' ? 48 : 34) * Math.max(0.05, speed);
       const f = Math.min(base, 2800);
       this.motor[0].frequency.setTargetAtTime(f * 0.5 + 40, t, 0.1);
       this.motor[1].frequency.setTargetAtTime(f + 60, t, 0.1);
@@ -419,7 +660,12 @@ export class TrainAudio {
       this.motorG.gain.setTargetAtTime(ev * whine, t, 0.3);
     } else this.motorG.gain.setTargetAtTime(0, t, 0.2);
 
-    if (type === 'diesel' || type === 'dmu') {
+    const dieselOn = type === 'diesel' || type === 'dmu';
+    if (L.diesel) {
+      L.diesel.src.playbackRate.setTargetAtTime((type === 'dmu' ? 1.15 : 0.9) * (1 + 0.45 * Math.max(load, Math.min(1, speed / 25) * 0.6)), t, 0.6);
+      L.diesel.g.gain.setTargetAtTime(dieselOn ? ev * (0.5 + 0.6 * load) : 0, t, 0.4);
+    }
+    if (dieselOn && !L.diesel) {
       const idle = type === 'dmu' ? 38 : 26;
       const rpm = idle * (1 + 0.9 * Math.max(load, Math.min(1, speed / 25) * 0.6));
       this.diesel.frequency.setTargetAtTime(rpm, t, 0.6);
@@ -429,7 +675,12 @@ export class TrainAudio {
       this.dieselG.gain.setTargetAtTime(ev * (0.12 + 0.16 * load), t, 0.4);
     } else this.dieselG.gain.setTargetAtTime(0, t, 0.2);
 
-    if (type === 'steam' && ev > 0.01) {
+    if (L.steam) {
+      const run = type === 'steam' && speed > 0.3;
+      L.steam.src.playbackRate.setTargetAtTime(Math.max(0.5, Math.min(1.8, 0.45 + speed / 9)), t, 0.5);
+      L.steam.g.gain.setTargetAtTime(run ? ev * (0.55 + 0.4 * load) : 0, t, 0.3);
+    }
+    if (type === 'steam' && ev > 0.01 && !L.steam) {
       // 4 exhaust beats per driving-wheel revolution (1.56 m wheels)
       const rate = speed > 0.3 ? (4 * speed) / (Math.PI * 1.56) : 0;
       this.chuffAcc += dt * rate;

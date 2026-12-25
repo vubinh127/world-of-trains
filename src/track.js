@@ -212,8 +212,20 @@ export class PathField {
 /* Sweep a 2D cross-section along a path.                             */
 /* profile: [[offset, y], ...] or fn(s, p, nx, nz) returning one.     */
 /* opts.uvLength: if set, adds UVs (u across 0..1, v = s / uvLength). */
+/* opts.flat: hard edges between profile segments (crisp concrete).   */
 /* ------------------------------------------------------------------ */
-export function sweep(path, { s0 = 0, s1 = path.length, step = 2, closed = false, uvLength = 0 } = {}, profile) {
+export function sweep(path, { s0 = 0, s1 = path.length, step = 2, closed = false, uvLength = 0, flat = false } = {}, profile) {
+  if (flat) {
+    // duplicate every inner profile point so neighbouring faces don't share normals
+    const dup = (prof) => {
+      const out = [prof[0]];
+      for (let i = 1; i < prof.length - 1; i++) out.push(prof[i], prof[i]);
+      out.push(prof[prof.length - 1]);
+      return out;
+    };
+    const inner = profile;
+    profile = typeof inner === 'function' ? (s, p, nx, nz) => dup(inner(s, p, nx, nz)) : dup(inner);
+  }
   const isFn = typeof profile === 'function';
   const count = closed ? Math.round(path.length / step) : Math.max(2, Math.round((s1 - s0) / step) + 1);
   const realStep = closed ? path.length / count : (s1 - s0) / (count - 1);
@@ -244,6 +256,7 @@ export function sweep(path, { s0 = 0, s1 = path.length, step = 2, closed = false
   for (let i = 0; i < segs; i++) {
     const i1 = (i + 1) % rings;
     for (let j = 0; j < P - 1; j++) {
+      if (flat && j % 2 === 1) continue;
       const a = i * P + j;
       const b = i * P + j + 1;
       const c = i1 * P + j;

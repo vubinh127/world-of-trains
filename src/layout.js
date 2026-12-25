@@ -1,4 +1,4 @@
-import { TrackPath, Zone, frameAt } from './track.js';
+import { TrackPath, Zone, frameAt, smooth } from './track.js';
 
 export const MAP_SIZE = 3400;
 export const HALF = MAP_SIZE / 2;
@@ -11,6 +11,10 @@ export const PLATFORM_Y = 1.6;
 export const EDGE = 1.75; // platform edge distance from track centre
 export const PLATFORM_W = 4.4;
 export const LANE = 5; // spacing between parallel tracks
+export const METRO_Y = 10.5; // rail level of the elevated metro
+export const METRO_GAP = 2.1; // each metro track sits this far from the viaduct centre line
+export const EXPRESS_Y = 19.5; // deck level of the elevated expressway (above the metro)
+export const OVERPASS_Y = 9.6; // deck level of a road bridge over the railway
 
 const MAIN_PTS = [
   [820, -60], [835, 180], [770, 420], [580, 600], [310, 700], [40, 725], [-250, 700], [-520, 610], [-700, 430],
@@ -28,16 +32,30 @@ export const ROADS = [
     traffic: true,
     closed: true,
     pts: [[420, 340], [600, 470], [780, 520], [900, 460], [930, 300], [960, 100], [960, -180], [880, -300], [700, -260], [480, -200], [330, 0], [330, 200]],
+    overpass: [[773, -284]], // here the road climbs over the main line
   },
   {
     name: 'Đường Vành Đai Tây',
     traffic: true,
     closed: true,
     pts: [[-300, 180], [-380, -40], [-500, -160], [-760, -150], [-950, -40], [-960, 200], [-820, 320], [-600, 280], [-420, 300]],
+    overpass: [[-687, 299]],
+  },
+  {
+    // elevated expressway on piers, crossing over the metro, the railway and the ring road
+    name: 'Cao Tốc Trên Cao',
+    traffic: true,
+    closed: true,
+    base: EXPRESS_Y,
+    lanes: 2, // two lanes per direction
+    pts: [[150, -330], [420, -330], [620, -300], [860, -200], [1000, -20], [1010, 200], [880, 330], [700, 170], [560, 100], [380, 120], [230, 60], [100, -140]],
   },
   { name: 'Phố Ga Trung Tâm', traffic: false, closed: false, pts: [[790, 58], [650, 45], [520, 10], [395, -95]] },
   { name: 'Phố Ga Tây Sơn', traffic: false, closed: false, pts: [[-548, 548], [-500, 470], [-430, 318]] },
 ];
+
+// centre line of the metro viaduct (closed loop around the city centre, crossing the main line twice)
+const METRO_PTS = [[430, -110], [560, -175], [700, -175], [790, -110], [890, -30], [905, 80], [880, 180], [760, 250], [620, 300], [480, 290], [380, 200], [360, 40]];
 
 function makeStation(line, { name, near, kind, half = 80, side = 1, s = null, buildingSide = null, island = 0 }) {
   const path = line.path;
@@ -80,35 +98,198 @@ function makeStation(line, { name, near, kind, half = 80, side = 1, s = null, bu
   return st;
 }
 
+/** Cubic Bezier between two anchors with given unit tangents, sampled every ~6 m. */
+function bezier(p0, t0, p1, t1, k = 0.38) {
+  const d = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+  const c0 = [p0[0] + t0[0] * d * k, p0[1] + t0[1] * d * k];
+  const c1 = [p1[0] - t1[0] * d * k, p1[1] - t1[1] * d * k];
+  const n = Math.max(4, Math.ceil(d / 6));
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    const a = (1 - t) ** 3;
+    const b = 3 * (1 - t) ** 2 * t;
+    const c = 3 * (1 - t) * t * t;
+    const e = t ** 3;
+    out.push([a * p0[0] + b * c0[0] + c * c1[0] + e * p1[0], a * p0[1] + b * c0[1] + c * c1[1] + e * p1[1]]);
+  }
+  return out;
+}
+/** Smooth track through anchors [{p:[x,z], t:[tx,tz]}] (tangents are normalised here). */
+function anchored(anchors) {
+  const A = anchors.map(({ p, t }) => {
+    const l = Math.hypot(t[0], t[1]);
+    return { p, t: [t[0] / l, t[1] / l] };
+  });
+  const pts = [];
+  for (let i = 0; i < A.length - 1; i++) {
+    const seg = bezier(A[i].p, A[i].t, A[i + 1].p, A[i + 1].t);
+    if (i) seg.shift();
+    pts.push(...seg);
+  }
+  return pts;
+}
+
+const line = (o) => ({ zones: [], stations: [], tunnels: [], closed: false, electric: false, elev: 0, ...o });
+
 export function buildNetwork() {
-  const main = { id: 0, name: 'Tuyến Chính', path: new TrackPath('Tuyến Chính', MAIN_PTS, true), closed: true, zones: [], stations: [], tunnels: [], electric: true, color: '#d9472b' };
-  makeStation(main, { name: 'Ga Trung Tâm', near: [826, 60], kind: 'big', buildingSide: -1, island: 14 });
+  const main = line({ id: 0, name: 'Tuyến Chính', path: new TrackPath('Tuyến Chính', MAIN_PTS, true), closed: true, electric: true, color: '#d9472b' });
+  makeStation(main, { name: 'Ga Trung Tâm', near: [826, 60], kind: 'big', buildingSide: -1 });
   makeStation(main, { name: 'Ga Hoa Sen', near: [330, 695], kind: 'pass', side: 1 });
   makeStation(main, { name: 'Ga Tây Sơn', near: [-580, 590], kind: 'big', buildingSide: -1 });
   makeStation(main, { name: 'Ga Đồi Thông', near: [-640, -470], kind: 'pass', side: 1 });
   makeStation(main, { name: 'Ga Mây Trắng', near: [600, -540], kind: 'pass', side: 1 });
+  const at = (s) => {
+    const f = frameAt(main.path, s);
+    return { p: [f.p.x, f.p.z], t: [f.t.x, f.t.z] };
+  };
+  const J = { P1: 300, J1: 450, P2: 750, J2: 2600 };
 
-  // Mountain line: starts beside Ga Trung Tâm (shares its island platform), climbs into the mountains.
-  const tt = main.stations[0];
-  const mp = main.path;
-  const pts = [];
-  for (let ds = -85; ds <= 95; ds += 30) {
-    const f = frameAt(mp, tt.s + ds);
-    pts.push([f.p.x + f.n.x * 14, f.p.z + f.n.z * 14]);
-  }
-  pts.push([902, 335], [960, 418], [1030, 450], [1150, 452], [1240, 425], [1320, 350], [1385, 245], [1428, 125], [1440, 20]);
-  const mountain = { id: 1, name: 'Tuyến Núi', path: new TrackPath('Tuyến Núi', pts, false), closed: false, zones: [], stations: [], tunnels: [], electric: false, color: '#2b7bd9' };
+  // Mountain branch: a single track from a triangle junction ("wye") north of Ga Trung Tâm,
+  // up through Ga Đèo Gió (passing loop) to the terminus Ga Thung Lũng Mây. Trains go up, turn
+  // round at the terminus, come down and rejoin the main line by the other leg of the triangle.
+  const APEX = [1030, 450];
+  const mountain = line({
+    id: 1,
+    name: 'Tuyến Núi',
+    path: new TrackPath('Tuyến Núi', [APEX, [1150, 452], [1240, 425], [1320, 350], [1385, 245], [1428, 125], [1440, 20]], false),
+    bidir: true,
+    region: 'mountain',
+    vlim: 18,
+    color: '#2b7bd9',
+  });
   const ml = mountain.path.length;
-  makeStation(mountain, { name: 'Ga Trung Tâm', kind: 'terminus', s: 85, half: 80, side: -1 });
-  mountain.stations[0].shared = true; // platform is Ga Trung Tâm's island
-  makeStation(mountain, { name: 'Ga Đèo Gió', near: [1090, 452], kind: 'pass', half: 48 });
+  makeStation(mountain, { name: 'Ga Đèo Gió', near: [1200, 440], kind: 'pass', half: 48 });
   makeStation(mountain, { name: 'Ga Thung Lũng Mây', kind: 'terminus', s: ml - 85, half: 80, side: 1 });
+  mountain.deadEnd = ml;
+  const mt0 = frameAt(mountain.path, 0).t;
+  const legS = line({
+    id: 4,
+    name: 'Nhánh lên núi',
+    path: new TrackPath('Nhánh lên núi', anchored([at(J.P1), { p: [905, 362], t: [0.62, 0.78] }, { p: APEX, t: [mt0.x, mt0.z] }]), false),
+    region: 'mountain',
+    branch: true,
+    vlim: 14,
+    color: '#2b7bd9',
+  });
+  const legN = line({
+    id: 5,
+    name: 'Nhánh xuống núi',
+    path: new TrackPath('Nhánh xuống núi', anchored([{ p: APEX, t: [-mt0.x, -mt0.z] }, { p: [880, 528], t: [-0.86, 0.5] }, at(J.P2)]), false),
+    region: 'mountain',
+    branch: true,
+    vlim: 14,
+    color: '#2b7bd9',
+  });
 
-  // Single-track sections between passing points (only the mountain line needs them).
-  const mid = mountain.stations[1];
-  mountain.sections = [
-    { from: 0, to: mid.zone.s0, holder: null },
-    { from: mid.zone.s1, to: ml, holder: null },
+  // Cross line: a one-way short cut through the middle of the loop with Ga Bờ Hồ, from the north
+  // side of Ga Trung Tâm to the west side before Ga Đồi Thông (skipping Hoa Sen and Tây Sơn).
+  const cross = line({
+    id: 6,
+    name: 'Tuyến Ngang',
+    path: new TrackPath(
+      'Tuyến Ngang',
+      anchored([at(J.J1), { p: [640, 430], t: [-1, -0.05] }, { p: [380, 410], t: [-0.9, -0.4] }, { p: [130, 268], t: [-0.76, -0.65] }, { p: [-80, 135], t: [-0.95, -0.3] }, { p: [-330, 95], t: [-1, 0.05] }, at(J.J2)]),
+      false
+    ),
+    electric: true,
+    branch: true,
+    vlim: 22,
+    color: '#e0a92a',
+  });
+  makeStation(cross, { name: 'Ga Bờ Hồ', near: [130, 268], kind: 'pass', half: 60, side: 1 });
+
+  const junctions = [
+    [{ line: main, s: J.P1 }, { line: legS, s: 0 }],
+    [{ line: legS, s: 'end' }, { line: legN, s: 0 }, { line: mountain, s: 0 }],
+    [{ line: legN, s: 'end' }, { line: main, s: J.P2 }],
+    [{ line: main, s: J.J1 }, { line: cross, s: 0 }],
+    [{ line: cross, s: 'end' }, { line: main, s: J.J2 }],
   ];
-  return { lines: [main, mountain], main, mountain };
+  for (const l of [main, mountain, legS, legN, cross]) l.yAt = () => 0;
+
+  // Elevated metro: one viaduct, two tracks. Each track is its own closed line running one way
+  // (the inner track in reverse), with side platforms on the outside at every station.
+  const centre = new TrackPath('Metro', METRO_PTS, true);
+  const offsetPts = (o) => {
+    const out = [];
+    const n = Math.round(centre.length / 8);
+    for (let i = 0; i < n; i++) {
+      const f = frameAt(centre, (i / n) * centre.length);
+      out.push([f.p.x + f.n.x * o, f.p.z + f.n.z * o]);
+    }
+    return out;
+  };
+  const metroLine = (id, name, pts, color) => ({ id, name, path: new TrackPath(name, pts, true), closed: true, zones: [], stations: [], tunnels: [], electric: true, elev: METRO_Y, metro: true, color });
+  const metroA = metroLine(2, 'Metro số 1 · chiều thuận', offsetPts(METRO_GAP), '#8e44ad');
+  const metroB = metroLine(3, 'Metro số 1 · chiều ngược', offsetPts(-METRO_GAP).reverse(), '#b06ad0');
+  metroA.centre = metroB.centre = centre;
+  const METRO_STATIONS = [
+    ['Metro Nhà Hát', [700, 268]],
+    ['Metro Chợ Lớn', [420, 252]],
+    ['Metro Phố Cổ', [600, -178]],
+    ['Metro Bến Xe', [902, 50]],
+  ];
+  for (const [name, near] of METRO_STATIONS) {
+    const a = makeStation(metroA, { name, near, kind: 'halt', half: 42, side: 1 });
+    const b = makeStation(metroB, { name, near, kind: 'halt', half: 42, side: 1 });
+    a.elevated = b.elevated = true;
+    b.twin = a; // drawn once on the minimap / counted once
+  }
+  metroA.yAt = metroB.yAt = () => METRO_Y;
+  for (const l of [metroA, metroB]) {
+    // signal blocks: split after every station so the trains keep their distance
+    l.blockAt = l.stations.flatMap((st) => [st.s + st.half + 15, st.s + st.half + 15 + l.path.length / 8]);
+  }
+
+  const hsr = buildHSR();
+  return { lines: [main, mountain, legS, legN, cross, metroA, metroB, hsr], junctions, main, mountain, legS, legN, cross, metroA, metroB, hsr };
+}
+
+/*
+ * High-speed line: a double-track viaduct straight across the southern valley. At both ends the
+ * tracks dive into tunnels and turn round inside the mountains (out of sight), so the 400 km/h
+ * train crosses the map every few tens of seconds, alternately on each track.
+ */
+export const HSR_Z = 900;
+export const HSR_PORTAL = 905; // |x| of the tunnel portals
+export const HSR_Y = 9; // rail level on the viaduct
+function buildHSR() {
+  const g = 2.3;
+  const X = HSR_PORTAL;
+  const pts = [
+    [-X, HSR_Z - g], [-X / 2, HSR_Z - g], [0, HSR_Z - g], [X / 2, HSR_Z - g], [X, HSR_Z - g],
+    [X + 200, HSR_Z - g - 10], [X + 420, HSR_Z - 120], [X + 560, HSR_Z], [X + 420, HSR_Z + 120], [X + 200, HSR_Z + g + 10],
+    [X, HSR_Z + g], [X / 2, HSR_Z + g], [0, HSR_Z + g], [-X / 2, HSR_Z + g], [-X, HSR_Z + g],
+    [-X - 200, HSR_Z + g + 10], [-X - 420, HSR_Z + 120], [-X - 560, HSR_Z], [-X - 420, HSR_Z - 120], [-X - 200, HSR_Z - g - 10],
+  ];
+  const path = new TrackPath('Đường sắt siêu tốc', pts, true);
+  const sAt = (x, z) => path.project(x, z);
+  const s1 = sAt(X, HSR_Z - g);
+  const s2 = sAt(X, HSR_Z + g);
+  const s3 = sAt(-X, HSR_Z + g);
+  const hsr = line({
+    id: 7,
+    name: 'Đường sắt siêu tốc',
+    path,
+    closed: true,
+    electric: true,
+    solo: true,
+    hsr: true,
+    color: '#f0f0f0',
+    // visible stretches [0, s1] and [s2, s3]; the rest runs in tunnels
+    visible: [[0, s1], [s2, s3]],
+    tunnels: [
+      { sa: s1, sb: s2, hidden: true, name: 'Hầm Xuyên Núi Đông' },
+      { sa: s3, sb: path.length, hidden: true, name: 'Hầm Xuyên Núi Tây' },
+    ],
+    blockAt: [],
+  });
+  // rail level: on the viaduct in the middle, down to the ground at the portals
+  const q = { x: 0, z: 0 };
+  hsr.yAt = (s) => {
+    path.sample(s, q);
+    return HSR_Y * smooth(X - 20, X - 340, Math.abs(q.x));
+  };
+  return hsr;
 }

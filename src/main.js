@@ -4,6 +4,7 @@ import { buildWorld } from './world.js';
 import { Railway, headlightMat, carMats } from './trains.js';
 import { Roads } from './roads.js';
 import { Minimap } from './minimap.js';
+import { UFO } from './ufo.js';
 import { Environment } from './env.js';
 import { TrainAudio, HORN_FOR_EVENT } from './audio.js';
 import './style.css';
@@ -46,6 +47,10 @@ function start() {
   const trains = rail.trains;
   const roads = new Roads(scene, world);
   const audio = new TrainAudio();
+  const ufo = new UFO(scene);
+  const ufoVol = (p) => Math.min(1, 260 / Math.max(1, p.distanceTo(camera.position)));
+  ufo.onAppear = (p) => audio.ufo('arrive', ufoVol(p));
+  ufo.onLeave = (p) => audio.ufo('leave', ufoVol(p));
 
   // One real headlight beam, on the train we're watching or riding.
   const headlight = new THREE.SpotLight(0xfff0d0, 0, 320, 0.38, 0.55, 1.6);
@@ -77,7 +82,7 @@ function start() {
 
   function followPoint(train, out) {
     const p = train.loco.position;
-    return out.set(p.x, 2.5, p.z);
+    return out.set(p.x, p.y + 2.5, p.z);
   }
 
   function useOrbit() {
@@ -329,8 +334,20 @@ function start() {
   function honk(train, pattern) {
     const t = train || (state.seat ? state.seat.train : state.train);
     const d = state.seat && state.seat.train === t ? 0 : nearestCar(t).d;
-    const vol = state.seat && state.seat.train === t ? (state.mode === 'cab' ? 0.75 : 0.55) : Math.min(1, 1.4 / (1 + (d / 180) ** 2));
-    audio.horn(t.horn, pattern, vol, Math.min(1, d / 900));
+    const riding = state.seat && state.seat.train === t;
+    const vol = riding ? (state.mode === 'cab' ? 0.75 : 0.55) : Math.min(1, 1.4 / (1 + (d / 180) ** 2));
+    // sound travels at 343 m/s; a train coming towards us sounds higher (Doppler)
+    let doppler = 1;
+    if (!riding) {
+      const p = t.loco.position;
+      const ry = t.loco.rotation.y + (t.head.flip ? Math.PI : 0);
+      const dx = camera.position.x - p.x;
+      const dz = camera.position.z - p.z;
+      const l = Math.hypot(dx, dz) || 1;
+      const vr = (t.v * (Math.sin(ry) * dx + Math.cos(ry) * dz)) / l;
+      doppler = 343 / (343 - Math.max(-60, Math.min(60, vr)));
+    }
+    audio.horn(t.horn, pattern, vol, Math.min(1, d / 900), { delay: riding ? 0 : d / 343, doppler });
   }
   function setSound(on) {
     audio.setEnabled(on);
@@ -417,7 +434,7 @@ function start() {
     const info = $('info');
     if (!t) {
       $('hud-train').textContent = state.mode === 'top' ? 'Toàn cảnh thế giới' : 'Đang khám phá';
-      $('hud-detail').textContent = `${trains.length} đoàn tàu · ${world.lines.length} tuyến · ${world.stations.filter((s) => !s.shared).length} nhà ga · ${roads.vehicles.length} xe trên đường`;
+      $('hud-detail').textContent = `${trains.length} đoàn tàu · ${new Set(world.lines.map((l) => l.name.split(' ·')[0])).size} tuyến · ${world.stations.filter((s) => !s.shared && !s.twin).length} nhà ga · ${roads.vehicles.length} xe trên đường`;
       info.querySelector('.speed').style.display = 'none';
       $('throttle').style.display = 'none';
       $('hud-status').textContent = '';
@@ -443,8 +460,8 @@ function start() {
         return `🚉 Đang đỗ tại ${st.name} · chạy sau ${st.t}s`;
       case 'hold':
         if (st.reason === 'yield') return `⏸ Đang đứng ở đường tránh, nhường tàu ${st.other || 'nhanh'} vượt`;
-        if (st.reason === 'section') return '⏸ Chờ tàu ngược chiều vào ga tránh';
-        if (st.reason === 'gate') return '⏸ Chờ đường chính thông để xuất phát';
+        if (st.reason === 'signal') return `🚦 ${st.name ? 'Đỗ tại ' + st.name + ', c' : 'C'}hờ tín hiệu xuất phát`;
+        if (st.reason === 'region') return '⏸ Chờ tuyến núi bớt tàu';
         return `🚉 Sắp xuất phát${st.name ? ' từ ' + st.name : ''}`;
       case 'toyield':
         return `🔀 Vào đường tránh nhường tàu ${st.other || 'nhanh'}`;
@@ -453,7 +470,9 @@ function start() {
       case 'next':
         return `➡️ Ga kế tiếp: ${st.name}`;
       case 'wait':
-        return '⏸ Chờ đường vào ga';
+        return st.reason === 'region' ? '⏸ Chờ tuyến núi bớt tàu' : '🚦 Dừng chờ tín hiệu, đoạn phía trước có tàu';
+      case 'branch':
+        return `🔀 Đang chạy trên ${st.name}`;
       default:
         return t.stopsAt({ kind: 'pass' }) ? '➡️ Đang chạy' : '➡️ Chạy suốt, không đỗ ga';
     }
@@ -505,6 +524,7 @@ function start() {
     const dist = state.seat ? 0 : camera.position.distanceTo(controls.target);
     env.update(dt, camera.position, focus, THREE.MathUtils.clamp(dist * 0.9, 140, 1300));
     world.clouds.rotation.y += dt * 0.0025;
+    ufo.update(dt, camera, world.ground);
     rail.smoke.uniforms.scale.value = window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
 
     // From inside a car the window panes are see-through; from outside they glow at night.
@@ -559,9 +579,7 @@ function start() {
         carGain = (i) => proximity(listen.cars[i].obj.position.distanceTo(camera.position)) * 1.2;
       }
       // curvature of the track under the train (1 / radius)
-      listen.path.tangent(listen.s, tA);
-      listen.path.tangent(listen.s - listen.dir * 30, tB);
-      const curve = Math.acos(Math.min(1, tA.x * tB.x + tA.z * tB.z)) / 30;
+      const curve = listen.curvature();
       const ring = roads.nearestRinging(camera.position);
       const bell = ring < 400 ? (1 / (1 + (ring / 45) ** 2)) * (inside ? 0.45 : 1) : 0;
       audio.update(dt, { speed: listen.speed, accel: accelOf(listen), type: listen.horn, curve, vol, muffle, tunnel, engine, bell });
@@ -592,7 +610,7 @@ function start() {
 
   enterFollow(trains[0]);
   updateClock();
-  if (params.has('debug')) window.__wot = { world, rail, trains, roads, camera, controls, env, state, audio, enterFree, enterFollow, enterCab, enterWindow, enterTop, updateToolbar, held };
+  if (params.has('debug')) window.__wot = { world, rail, trains, roads, ufo, camera, controls, env, state, audio, enterFree, enterFollow, enterCab, enterWindow, enterTop, updateToolbar, held };
   updateToolbar();
   requestAnimationFrame(frame);
   $('loading').classList.add('done');

@@ -1,15 +1,12 @@
 import * as THREE from 'three';
-import { buildCoach, buildElectricLoco, buildDieselLoco, buildHighSpeedPower, buildSteamLoco, buildTender, buildDMU, buildWagon, makeCarMesh, carMats } from './rollingstock.js';
+import { buildCoach, buildElectricLoco, buildDieselLoco, buildHighSpeedPower, buildSteamLoco, buildTender, buildDMU, buildWagon, buildMetroCar, makeCarMesh, carMats } from './rollingstock.js';
 
 export { carMats };
 
 const ACCEL = 0.55; // m/s²
 const DECEL = 0.75; // m/s² service braking
-const SAFE = 70; // metres kept behind the tail of the train ahead
-const FOUL_MARGIN = 8; // metres kept before a fouling point
-const SWITCH_V = 15; // m/s through turnouts into a loop
 const GAP = 0.9; // between car bodies
-const DWELL = { big: 20, pass: 12, terminus: 25 };
+const DWELL = { big: 20, pass: 12, terminus: 25, halt: 9 };
 
 /* ---------- headlight glow sprites ---------- */
 function glowTexture() {
@@ -45,6 +42,10 @@ function defs() {
     box: buildWagon('box'),
     tank: buildWagon('tank'),
     cont: buildWagon('container'),
+    metroCab: buildMetroCar({ cab: true }),
+    metroMid: buildMetroCar({ cab: false }),
+    emuCab: buildMetroCar({ cab: true, panto: true }),
+    emuMid: buildMetroCar({ cab: false, panto: true }),
   };
   return D;
 }
@@ -63,6 +64,14 @@ const PAL = {
   contBlue: { cargo: 0x1f6fb2, cargo2: 0x185a92 },
   contRed: { cargo: 0xb8382c, cargo2: 0x962c22 },
   contGreen: { cargo: 0x2e8b57, cargo2: 0x226b43 },
+  se3: { body: 0xb3261e, body2: 0xf1ead8, stripe: 0xf1ead8, roof: 0x7d8288, seat: 0x2f5aa8 },
+  se3Coach: { body: 0xf1ead8, stripe: 0xb3261e, body2: 0xe8e8e8, door: 0xc9c3b4, seat: 0x2f5aa8 },
+  freight2: { body: 0x2f6b4f, stripe: 0xf2c230, roof: 0x4b4f54 },
+  contYellow: { cargo: 0xe0a92a, cargo2: 0xb8871c },
+  emu: { body: 0xf3f3f0, body2: 0xd0d4d8, stripe: 0xe07b1f, roofeq: 0x9aa0a6, seat: 0xc8661c },
+  metroA: { body: 0xf4f4f6, body2: 0xc9ced4, stripe: 0x8e44ad, roofeq: 0xb6bbc1, seat: 0x6a3d8f },
+  metroB: { body: 0xf4f4f6, body2: 0xc9ced4, stripe: 0x1d9bd1, roofeq: 0xb6bbc1, seat: 0x23617f },
+  bullet: { body: 0xf7f7f5, body2: 0x23272e, stripe: 0xd4a017, roof: 0xdfe3e8, seat: 0x37474f },
 };
 
 const STOPS = {
@@ -75,72 +84,137 @@ export const TRAIN_DEFS = [
   {
     name: 'Thống Nhất SE1',
     kind: 'Tàu khách nhanh · đầu máy điện',
-    line: 'main',
     vmax: 30,
     stops: 'big',
     horn: 'electric',
     color: '#2659a8',
-    start: { station: 'Ga Trung Tâm', dwell: 6 },
+    start: { line: 'main', station: 'Ga Trung Tâm', dwell: 6 },
     cars: [['eloco', PAL.express], ...Array(6).fill(['coach', PAL.expressCoach])],
   },
   {
     name: 'Sao Băng',
     kind: 'Tàu cao tốc',
-    line: 'main',
     vmax: 40,
     stops: 'big',
     horn: 'hs',
     color: '#d62a2a',
-    start: { at: 0.27 },
+    start: { line: 'main', at: 0.27 },
     cars: [['hs', PAL.hs], ...Array(5).fill(['hsCoach', PAL.hs]), ['hs', PAL.hs, true]],
   },
   {
     name: 'Tàu hàng H12',
     kind: 'Tàu hàng · đầu máy diesel',
-    line: 'main',
     vmax: 18,
     stops: 'none',
     yields: true,
     horn: 'diesel',
     color: '#e0702a',
-    start: { at: 0.5 },
+    start: { line: 'main', at: 0.5 },
     cars: [['dloco', PAL.freight], ['cont', PAL.contBlue], ['box', PAL.box], ['tank', PAL.tank], ['cont', PAL.contRed], ['tank', PAL.tank], ['box', PAL.box], ['cont', PAL.contGreen], ['cont', PAL.contBlue]],
   },
   {
     name: 'Di Sản',
     kind: 'Tàu hơi nước du lịch',
-    line: 'main',
     vmax: 15,
     stops: 'all',
     yields: true,
+    mountain: true,
     horn: 'steam',
     color: '#1f3d30',
-    start: { station: 'Ga Mây Trắng', dwell: 4 },
+    start: { line: 'main', station: 'Ga Mây Trắng', dwell: 4 },
     cars: [['steam', PAL.steam], ['tender', PAL.steam], ['heritage', PAL.heritage], ['heritage', PAL.heritage], ['heritage', PAL.heritage]],
   },
   {
     name: 'Mây Ngàn 1',
-    kind: 'Tàu tự hành diesel · tuyến núi',
-    line: 'mountain',
+    kind: 'Tàu tự hành diesel (DMU)',
     vmax: 20,
     stops: 'all',
+    mountain: true,
     horn: 'dmu',
     color: '#2b9a5a',
-    start: { station: 'Ga Trung Tâm', dir: 1, dwell: 8 },
+    start: { line: 'mountain', station: 'Ga Thung Lũng Mây', dwell: 14 },
     cars: [['dmuCab', PAL.dmuA], ['coach', PAL.dmuA], ['dmuCab', PAL.dmuA, true]],
   },
   {
     name: 'Mây Ngàn 2',
-    kind: 'Tàu tự hành diesel · tuyến núi',
-    line: 'mountain',
+    kind: 'Tàu tự hành diesel (DMU)',
     vmax: 20,
     stops: 'all',
+    mountain: true,
     horn: 'dmu',
     color: '#2b7bd9',
-    start: { station: 'Ga Thung Lũng Mây', dir: -1, dwell: 18 },
+    start: { line: 'mountain', station: 'Ga Đèo Gió', dwell: 10 },
     cars: [['dmuCab', PAL.dmuB], ['coach', PAL.dmuB], ['dmuCab', PAL.dmuB, true]],
   },
+  {
+    name: 'Thống Nhất SE3',
+    kind: 'Tàu khách nhanh · đầu máy điện',
+    vmax: 28,
+    stops: 'big',
+    horn: 'electric',
+    color: '#b3261e',
+    start: { line: 'main', station: 'Ga Tây Sơn', dwell: 14 },
+    cars: [['eloco', PAL.se3], ...Array(5).fill(['coach', PAL.se3Coach])],
+  },
+  {
+    name: 'Tàu hàng H14',
+    kind: 'Tàu hàng · hai đầu máy diesel',
+    vmax: 17,
+    stops: 'none',
+    yields: true,
+    horn: 'diesel',
+    color: '#2f6b4f',
+    start: { line: 'main', at: 0.68 },
+    cars: [['dloco', PAL.freight2], ['dloco', PAL.freight2], ['cont', PAL.contYellow], ['cont', PAL.contRed], ['box', PAL.box], ['box', PAL.box], ['tank', PAL.tank], ['cont', PAL.contBlue], ['cont', PAL.contYellow]],
+  },
+  {
+    name: 'Tàu ngoại ô LP2',
+    kind: 'Tàu điện ngoại ô (EMU)',
+    vmax: 24,
+    stops: 'all',
+    yields: true,
+    horn: 'metro',
+    color: '#e07b1f',
+    start: { line: 'main', station: 'Ga Hoa Sen', dwell: 6 },
+    cars: [['emuCab', PAL.emu], ['emuMid', PAL.emu], ['emuMid', PAL.emu], ['emuCab', PAL.emu, true]],
+  },
+  {
+    name: 'Metro M1-01',
+    kind: 'Metro trên cao · chiều thuận',
+    vmax: 22,
+    stops: 'all',
+    horn: 'metro',
+    color: '#8e44ad',
+    start: { line: 'metroA', at: 0.05 },
+    cars: [['metroCab', PAL.metroA], ['metroMid', PAL.metroA], ['metroCab', PAL.metroA, true]],
+  },
+  {
+    name: 'Metro M1-02',
+    kind: 'Metro trên cao · chiều ngược',
+    vmax: 22,
+    stops: 'all',
+    horn: 'metro',
+    color: '#1d9bd1',
+    start: { line: 'metroB', at: 0.55 },
+    cars: [['metroCab', PAL.metroB], ['metroMid', PAL.metroB], ['metroCab', PAL.metroB, true]],
+  },
+  {
+    name: 'Tia Chớp 400',
+    kind: 'Tàu siêu tốc 400 km/h · chạy xuyên núi',
+    vmax: 400 / 3.6,
+    fixed: true,
+    stops: 'none',
+    horn: 'hs',
+    color: '#f2c94c',
+    start: { line: 'hsr', at: 0.02 },
+    cars: [['hs', PAL.bullet], ...Array(6).fill(['hsCoach', PAL.bullet]), ['hs', PAL.bullet, true]],
+  },
 ];
+
+const ELECTRIC = new Set(['electric', 'hs', 'metro']);
+const LOOK = 520; // metres reserved beyond the braking distance
+const REGION_CAP = { mountain: 2 }; // never more than 2 trains on the mountain branch: it can't jam
+const mod = (a, n) => ((a % n) + n) % n;
 
 /* ================================================================== */
 export class Train {
@@ -151,16 +225,12 @@ export class Train {
     this.cfg = cfg;
     this.name = cfg.name;
     this.kind = cfg.kind;
-    this.line = rail.world[cfg.line];
-    this.path = this.line.path;
-    this.closed = this.path.closed;
     this.vmax = cfg.vmax;
     this.horn = cfg.horn;
     this.color = cfg.color;
     this.stopsAt = STOPS[cfg.stops];
     this.yields = !!cfg.yields;
-    this.dir = 1;
-    this.s = 0;
+    this.electric = ELECTRIC.has(cfg.horn);
     this.v = 0;
     this.boost = 0;
     this.input = 0;
@@ -168,6 +238,7 @@ export class Train {
     this.cars = cfg.cars.map(([key, pal, flip]) => {
       const def = d[key];
       const obj = makeCarMesh(def, pal, this);
+      obj.rotation.order = 'YXZ';
       this.group.add(obj);
       const car = { def, obj, L: def.L, flip: !!flip, center: 0, sprites: [] };
       if (def.lights) {
@@ -183,21 +254,28 @@ export class Train {
       return car;
     });
     this.layout();
-    this.lanes = new Map();
+    this.steps = []; // edges under the train, head first: { edge, dir, node (passed to enter it) }
+    this.s = 0; // head position on steps[0].edge
+    this.ahead = []; // reserved edges beyond the head edge
+    this.lateNodes = [];
+    this.odo = 0;
+    this.time = 0;
     this.state = 'run';
     this.dwell = 0;
     this.holdT = 0;
     this.holdReason = null;
+    this.waitReason = null;
     this.atStation = null;
     this.lastStop = null;
+    this.lastStopOdo = -1e9;
     this.yieldInfo = null;
-    this.pending = null;
+    this.choice = null;
     this.target = null;
     this.events = [];
+    this.recent = [];
     this.hornPrev = new Map();
-    this._f = { x: 0, z: 0 };
-    this._r = { x: 0, z: 0 };
-    this._t = { x: 0, z: 0 };
+    this._a = { x: 0, z: 0 };
+    this._b = { x: 0, z: 0 };
   }
 
   layout() {
@@ -219,321 +297,380 @@ export class Train {
   get speed() {
     return this.v;
   }
-  get tailS() {
-    return this.s - this.dir * this.len;
+  get line() {
+    return this.steps[0].edge.line;
   }
-  /** Distance from a to b in the direction of travel (closed lines: always 0..L). */
-  ahead(a, b) {
-    if (this.closed) return this.path.wrap(this.dir * (b - a));
-    return this.dir * (b - a);
+
+  /* ---------- positions along the train ---------- */
+  headLeft() {
+    const st = this.steps[0];
+    return st.dir > 0 ? st.edge.len - this.s : this.s;
   }
-  distAhead(s) {
-    return this.ahead(this.s, s);
-  }
-  /** Is arc length s under the train (with some padding)? */
-  covers(s, pad = 0) {
-    let d = this.ahead(s, this.s);
-    if (this.closed && d > this.path.length - pad) d -= this.path.length;
-    return d >= -pad && d <= this.len + pad;
-  }
-  laneIn(z) {
-    const c = this.lanes.get(z);
-    return c ? c.lane : 0;
-  }
-  zoneAt(s) {
-    for (const z of this.line.zones) if (z.local(s) >= 0) return z;
-    return null;
-  }
-  offsetAt(s) {
-    for (const z of this.line.zones) {
-      if (z.local(s) >= 0) {
-        const c = this.lanes.get(z);
-        return c ? c.lane * z.factor(s) : 0;
+  /** Where is the point d metres behind the head (negative: ahead, on the reserved route)? */
+  posAt(d) {
+    const st0 = this.steps[0];
+    if (d < 0) {
+      let rem = -d;
+      const left = this.headLeft();
+      if (rem <= left || !this.ahead.length) return { edge: st0.edge, t: st0.edge.path.wrap(this.s + st0.dir * rem), i: 0 };
+      rem -= left;
+      for (const a of this.ahead) {
+        if (rem <= a.edge.len) return { edge: a.edge, t: a.dir > 0 ? rem : a.edge.len - rem, i: 0 };
+        rem -= a.edge.len;
       }
+      const a = this.ahead[this.ahead.length - 1];
+      return { edge: a.edge, t: a.dir > 0 ? a.edge.len : 0, i: 0 };
     }
-    return 0;
+    const avail = st0.dir > 0 ? this.s : st0.edge.len - this.s;
+    if (d <= avail || this.steps.length === 1) return { edge: st0.edge, t: st0.edge.path.wrap(this.s - st0.dir * d), i: 0 };
+    let rem = d - avail;
+    for (let i = 1; i < this.steps.length; i++) {
+      const st = this.steps[i];
+      if (rem <= st.edge.len || i === this.steps.length - 1) {
+        const r = Math.min(rem, st.edge.len);
+        return { edge: st.edge, t: st.dir > 0 ? st.edge.len - r : r, i };
+      }
+      rem -= st.edge.len;
+    }
+    return { edge: st0.edge, t: this.s, i: 0 };
   }
-  sampleTrack(s, out) {
-    this.path.sample(s, out);
-    const o = this.offsetAt(s);
-    if (o) {
-      this.path.tangent(s, this._t);
-      out.x += this._t.z * o;
-      out.z -= this._t.x * o;
-    }
+  samplePoint(d, out) {
+    const p = this.posAt(d);
+    p.edge.path.sample(p.t, out);
+    out.y = p.edge.line.yAt(p.edge.path.baseS(p.t));
     return out;
+  }
+  tangentAt(d, out) {
+    const p = this.posAt(d);
+    p.edge.path.tangent(p.t, out);
+    const st = this.steps[p.i] || this.steps[0];
+    out.x *= st.dir;
+    out.z *= st.dir;
+    return out;
+  }
+  curvature() {
+    this.tangentAt(0, this._a);
+    this.tangentAt(30, this._b);
+    return Math.acos(Math.min(1, this._a.x * this._b.x + this._a.z * this._b.z)) / 30;
+  }
+  hiddenAt(p) {
+    const s = p.edge.path.baseS(p.t);
+    return p.edge.line.tunnels.some((t) => t.hidden && s > t.sa + 6 && s < t.sb - 6);
   }
 
   placeCars() {
-    const f = this._f;
-    const r = this._r;
+    const f = { x: 0, z: 0, y: 0 };
+    const r = { x: 0, z: 0, y: 0 };
     for (const car of this.cars) {
       const b = car.def.bogie;
-      const c = this.s - this.dir * car.center;
-      this.sampleTrack(c + this.dir * b, f);
-      this.sampleTrack(c - this.dir * b, r);
-      car.obj.position.set((f.x + r.x) / 2, 0, (f.z + r.z) / 2);
+      this.samplePoint(car.center - b, f);
+      this.samplePoint(car.center + b, r);
+      car.obj.position.set((f.x + r.x) / 2, (f.y + r.y) / 2, (f.z + r.z) / 2);
       car.obj.rotation.y = Math.atan2(f.x - r.x, f.z - r.z) + (car.flip ? Math.PI : 0);
+      const pitch = Math.atan2(f.y - r.y, Math.hypot(f.x - r.x, f.z - r.z) || 1);
+      car.obj.rotation.x = car.flip ? pitch : -pitch;
+      if (this.cfg.fixed) car.obj.visible = !this.hiddenAt(this.posAt(car.center));
     }
   }
 
-  /* ---------- lanes through stations and passing loops ---------- */
-  fasterBehind() {
-    let best = null;
-    let bd = 2200;
-    for (const t of this.rail.trains) {
-      if (t === this || t.line !== this.line || t.vmax < this.vmax * 1.2) continue;
-      const d = this.path.wrap(this.tailS - t.s);
-      if (d < bd) {
-        bd = d;
-        best = t;
-      }
-    }
-    return best;
+  /* ---------- reservation ---------- */
+  free(e) {
+    return e.owner === null || e.owner === this;
   }
-
-  mainBlocked(z) {
-    return this.rail.trains.some((t) => t !== this && t.line === this.line && t.laneIn(z) === 0 && t.v < 1 && (z.local(t.s) >= 0 || z.local(t.tailS) >= 0));
-  }
-
-  chooseLane(z) {
-    if (!this.closed) return this.dir > 0 ? 0 : z.lanes[0];
-    const st = z.station;
-    const free = (l) => !z.reserved.has(l) || z.reserved.get(l) === this;
-    if (st && this.stopsAt(st)) {
-      const opts = st.platformLanes.filter((l) => l !== 0 && free(l));
-      if (opts.length) {
-        const lane = opts[Math.floor(Math.random() * opts.length)];
-        if (this.yields) {
-          const f = this.fasterBehind();
-          if (f) this.yieldInfo = { zone: z, train: f, greeted: false };
-        }
-        return lane;
-      }
-      return st.platformLanes.includes(0) ? 0 : null;
-    }
-    const loops = z.lanes.filter(free);
-    if (this.yields && loops.length) {
-      const f = this.fasterBehind();
-      if (f) {
-        this.yieldInfo = { zone: z, train: f, greeted: false };
-        return loops[0];
-      }
-    }
-    if (loops.length && this.mainBlocked(z)) return loops[0];
-    return 0;
-  }
-
-  decideLanes() {
-    this.pending = null;
-    const dDec = Math.max(1300, (this.v * this.v) / (2 * DECEL) + 450);
-    // only the next zone ahead, and only once every train in front of us has chosen its lane there
-    let next = null;
-    let nd = Infinity;
-    for (const z of this.line.zones) {
-      if (z.local(this.s) >= 0) continue;
-      const d = this.distAhead(this.dir > 0 ? z.s0 : z.s1);
-      if (d >= 0 && d < nd) {
-        nd = d;
-        next = z;
-      }
-    }
-    for (const z of this.line.zones) {
-      if (this.lanes.has(z) || z !== next) continue;
-      const entry = this.dir > 0 ? z.s0 : z.s1;
-      const d = nd;
-      if (d > dDec) continue;
-      if (this.closed && this.rail.trains.some((t) => t !== this && t.line === this.line && !t.lanes.has(z) && z.local(t.s) < 0 && t.distAhead(entry) < d)) {
-        this.pending = d < 400 ? z : null;
-        continue;
-      }
-      const lane = this.chooseLane(z);
-      if (lane === null) {
-        this.pending = z;
-        continue;
-      }
-      this.lanes.set(z, { lane, entered: false });
-      if (lane !== 0) z.reserved.set(lane, this);
-    }
-  }
-
-  releaseLanes() {
-    for (const [z, c] of this.lanes) {
-      const hIn = z.local(this.s) >= 0;
-      const tIn = z.local(this.tailS) >= 0;
-      if (hIn) c.entered = true;
-      if (z.exitLock === this) {
-        const u = z.local(this.tailS);
-        if (u < 0 || (this.dir > 0 ? u > z.len - z.foul : u < z.foul)) z.exitLock = null;
-      }
-      if (c.entered && !hIn && !tIn) {
-        this.lanes.delete(z);
-        if (z.reserved.get(c.lane) === this) z.reserved.delete(c.lane);
-        if (z.exitLock === this) z.exitLock = null;
-        if (this.yieldInfo && this.yieldInfo.zone === z) this.yieldInfo = null;
-      }
-    }
-  }
-
-  /* ---------- the train ahead on the same track (closed lines) ---------- */
-  gapTo(B) {
-    const P = this.path;
-    const L = P.length;
-    const headU = P.wrap(B.s - this.s);
-    const tailU = headU - B.len;
-    const lo = Math.max(tailU, 0);
-    const hi = headU;
-    if (hi < lo) return null;
-    let a = Infinity;
-    let b = -Infinity;
-    for (const z of this.line.zones) {
-      if (this.laneIn(z) === B.laneIn(z)) continue;
-      if (z.local(B.s) < 0 && z.local(B.tailS) < 0) continue;
-      a = P.wrap(z.s0 + z.foul - this.s);
-      if (a > L - z.len) a -= L;
-      b = a + z.len - 2 * z.foul;
-      break;
-    }
-    if (lo <= a || lo >= b) return { d: lo, m: lo === tailU ? SAFE : 0 };
-    if (hi >= b) return { d: b, m: FOUL_MARGIN };
-    return null;
-  }
-
-  obstacle() {
-    if (!this.closed) return null;
-    let best = null;
-    for (const t of this.rail.trains) {
-      if (t === this || t.line !== this.line) continue;
-      const g = this.gapTo(t);
-      if (g && (!best || g.d - g.m < best.d - best.m)) best = g;
-    }
-    return best;
-  }
-
-  /* ---------- open (single track) line: sections ---------- */
-  nextSection() {
-    const secs = this.line.sections;
-    const z = this.zoneAt(this.s);
-    if (z) return this.dir > 0 ? secs.find((s) => s.from >= z.s1 - 1) : secs.find((s) => s.to <= z.s0 + 1);
-    return secs.find((s) => this.s >= s.from - 1 && this.s <= s.to + 1);
-  }
-
-  releaseSections() {
-    if (this.closed) return;
-    const lo = Math.min(this.s, this.tailS);
-    const hi = Math.max(this.s, this.tailS);
-    for (const sec of this.line.sections) {
-      if (sec.holder !== this) continue;
-      const overlap = lo < sec.hi && hi > sec.lo;
-      if (overlap) sec.entered = true;
-      else if (sec.entered) {
-        sec.holder = null;
-        sec.entered = false;
-      }
-    }
-  }
-
-  /* ---------- where must we stop next? ---------- */
-  nextTarget() {
-    const L = this.path.length;
-    let best = null;
-    const consider = (d, kind, st) => {
-      if (!best || d < best.d) best = { d, kind, st };
-    };
-    for (const st of this.line.stations) {
-      if (!this.stopsAt(st)) continue;
-      const sp = st.s + (this.dir * this.len) / 2;
-      const d = this.distAhead(sp);
-      if (st === this.lastStop && d < 5) continue;
-      if (!this.closed && d < -0.5) continue;
-      if (this.closed && d > L - 1) continue;
-      consider(Math.max(0, d), 'stop', st);
-    }
-    if (this.pending) consider(this.distAhead(this.dir > 0 ? this.pending.s0 : this.pending.s1) - 15, 'wait', null);
-    if (this.yieldInfo && this.laneIn(this.yieldInfo.zone) !== 0 && !this.yieldInfo.released) {
-      const z = this.yieldInfo.zone;
-      const st = z.station;
-      if (!(st && this.stopsAt(st))) consider(this.distAhead(z.s1 - z.foul - FOUL_MARGIN), 'yield', st);
-    }
-    if (!this.closed) {
-      for (const sec of this.line.sections) {
-        if (sec.holder === this) continue;
-        const w = sec.wait[this.dir];
-        if (w === undefined) continue;
-        const d = this.distAhead(w);
-        if (d >= -1) consider(Math.max(0, d), 'wait', null);
-      }
-    }
-    return best;
-  }
-
-  /* ---------- departure checks ---------- */
-  yieldPassed() {
-    const yi = this.yieldInfo;
-    const z = yi.zone;
-    const F = yi.train;
-    const fx = z.s1 - z.foul;
-    return this.path.wrap(F.tailS - fx) < this.path.length / 2 && F.laneIn(z) !== this.laneIn(z) && z.local(F.tailS) < 0;
-  }
-
-  gateClear(z) {
-    const fx = z.s1 - z.foul;
-    const L = this.path.length;
-    for (const t of this.rail.trains) {
-      if (t === this || t.line !== this.line || t.laneIn(z) !== 0) continue;
-      // a train standing outside the zone (waiting for a platform) is no danger: it would see us first
-      if (t.v < 0.5 && z.local(t.s) < 0) continue;
-      const d = this.path.wrap(fx - t.s);
-      if (d < L / 2 && d < 320 + ((t.v * t.v) / (2 * DECEL)) * 1.3) return false;
-    }
+  allowEdge(e) {
+    if (e.region && !this.cfg.mountain) return false;
+    if (this.electric && !e.electric) return false;
     return true;
   }
+  inRegion(region) {
+    return this.steps.some((s) => s.edge.region === region) || this.ahead.some((a) => a.edge.region === region);
+  }
+  regionOK(e) {
+    if (!e.region || this.inRegion(e.region)) return true;
+    let n = 0;
+    for (const t of this.rail.trains) if (t !== this && t.inRegion(e.region)) n++;
+    return n < (REGION_CAP[e.region] ?? 99);
+  }
+  usesEdge(e) {
+    return this.steps.some((s) => s.edge === e) || this.ahead.some((a) => a.edge === e);
+  }
+  frontier() {
+    let dist = this.headLeft();
+    let last = this.steps[0];
+    for (const a of this.ahead) {
+      dist += a.edge.len;
+      last = a;
+    }
+    return { dist, last };
+  }
+  /** Distance from the head to the point where the train must stop (end of its reservation). */
+  authorityDist() {
+    if (this.cfg.fixed) return 1e9;
+    const { dist, last } = this.frontier();
+    const nx = last.edge.next[last.dir];
+    if (!nx.length) return dist - 3; // buffer stop
+    const node = nx[0].node;
+    return dist - (node.owner === this ? 0 : node.foul + 6);
+  }
 
-  canDepart() {
-    if (this.closed) {
-      const z = this.zoneAt(this.s);
-      const lane = z ? this.laneIn(z) : 0;
-      if (this.yieldInfo && this.yieldInfo.zone === z && lane !== 0) {
-        const passed = this.yieldPassed();
-        if (passed && !this.yieldInfo.greeted) {
-          this.yieldInfo.greeted = true;
-          this.yieldInfo.train.events.push('greet');
-        }
-        if (!passed && this.holdT < 90) {
-          this.holdReason = 'yield';
-          return false;
+  fasterBehind() {
+    const tail = this.cars[this.cars.length - 1].obj.position;
+    let best = null;
+    let bd = 1500;
+    for (const t of this.rail.trains) {
+      if (t === this || t.cfg.fixed || t.vmax < this.vmax * 1.2) continue;
+      if (t.steps[0].edge.line.metro !== this.steps[0].edge.line.metro) continue;
+      const h = t.loco.position;
+      const d = Math.hypot(h.x - tail.x, h.z - tail.z);
+      if (d > bd) continue;
+      t.tangentAt(0, this._a);
+      if (this._a.x * (tail.x - h.x) + this._a.z * (tail.z - h.z) <= 0) continue;
+      bd = d;
+      best = t;
+    }
+    return best;
+  }
+
+  /** Pick the onward edge at a switch. */
+  choose(node, opts) {
+    if (opts.length === 1) return opts[0];
+    const zone = opts.every((o) => o.edge.zone && o.edge.zone === opts[0].edge.zone) ? opts[0].edge.zone : null;
+    const rnd = (arr) => arr[Math.floor(Math.random() * arr.length)];
+    if (zone) {
+      const st = zone.station;
+      const stopping = st && this.stopsAt(st) && !(st === this.lastStop && this.odo - this.lastStopOdo < 600);
+      const freeOpts = opts.filter((o) => this.free(o.edge));
+      if (stopping) {
+        const plat = opts.filter((o) => o.edge.stops.some((x) => x.st === st));
+        const fp = plat.filter((o) => this.free(o.edge));
+        if (fp.length) return rnd(fp);
+        if (plat.length) return rnd(plat);
+      }
+      const main = opts.find((o) => o.edge.lane === 0);
+      const loops = freeOpts.filter((o) => o.edge.lane !== 0);
+      if (this.yields && loops.length && !this.yieldInfo) {
+        const f = this.fasterBehind();
+        if (f) {
+          const pick = rnd(loops);
+          this.yieldInfo = { train: f, node: pick.dir > 0 ? pick.edge.b : pick.edge.a, t0: this.time, greeted: false };
+          return pick;
         }
       }
-      if (z && lane !== 0) {
-        if ((z.exitLock && z.exitLock !== this) || !this.gateClear(z)) {
-          this.holdReason = 'gate';
-          return false;
-        }
-        z.exitLock = this;
+      if (main && this.free(main.edge)) return main;
+      if (loops.length) return rnd(loops);
+      return main || opts[0];
+    }
+    // a junction between lines: decide once, at random (re-roll if blocked for a long time)
+    const c = this.choice;
+    if (c && c.node === node && this.time - c.t < 25) {
+      const keep = opts.find((o) => o.edge === c.edge);
+      if (keep) return keep;
+    }
+    const w = opts.map((o) => {
+      if (o.edge.region) return this.regionOK(o.edge) ? 1.3 : 0;
+      if (o.edge.line.branch) return 0.9;
+      return 1;
+    });
+    let r = Math.random() * w.reduce((a, b) => a + b, 0);
+    let pick = opts[0];
+    for (let i = 0; i < opts.length; i++) {
+      if (r < w[i]) {
+        pick = opts[i];
+        break;
       }
-      if (this.yieldInfo) this.yieldInfo.released = true;
+      r -= w[i];
+    }
+    this.choice = { node, edge: pick.edge, t: this.time };
+    return pick;
+  }
+
+  /** A slow train waiting in a passing loop holds until the faster one has gone by. */
+  yieldHold(node) {
+    const yi = this.yieldInfo;
+    if (!yi || yi.node !== node) return false;
+    const F = yi.train;
+    const passed = F.recent.some((r) => r.node === node && r.time > yi.t0);
+    const h = F.loco.position;
+    const me = this.loco.position;
+    const far = Math.hypot(h.x - me.x, h.z - me.z) > 2600;
+    if (!passed && !far && this.time - yi.t0 < 110) {
+      this.waitReason = 'yield';
       return true;
     }
-    const sec = this.nextSection();
-    if (sec && sec.holder !== this) {
-      if (sec.holder) {
-        this.holdReason = 'section';
-        return false;
+    if (passed && !yi.greeted) F.events.push('greet');
+    this.yieldInfo = null;
+    return false;
+  }
+
+  extend() {
+    this.waitReason = null;
+    for (let guard = 0; guard < 14; guard++) {
+      const { dist, last } = this.frontier();
+      if (dist > (this.v * this.v) / (2 * DECEL) + LOOK) break;
+      const tg = this.nextStop();
+      if (tg && tg.d <= dist) break;
+      const all = last.edge.next[last.dir];
+      if (!all.length) break;
+      const node = all[0].node;
+      const opts = all.filter((o) => this.allowEdge(o.edge));
+      if (!opts.length) break;
+      const pick = this.choose(node, opts);
+      if (this.yieldHold(node)) break;
+      if (!this.free(pick.edge) || !(node.owner === null || node.owner === this)) {
+        this.waitReason = 'signal';
+        break;
       }
-      sec.holder = this;
-      sec.entered = false;
+      if (!this.regionOK(pick.edge)) {
+        this.waitReason = 'region';
+        break;
+      }
+      node.owner = this;
+      pick.edge.owner = this;
+      this.ahead.push({ edge: pick.edge, dir: pick.dir, node });
+      this.choice = null;
+    }
+  }
+
+  release() {
+    const L = this.len;
+    const st0 = this.steps[0];
+    let e = st0.dir > 0 ? this.s : st0.edge.len - this.s; // head -> entry of steps[i]
+    for (let i = 0; i < this.steps.length; i++) {
+      const st = this.steps[i];
+      if (st.node && st.node.owner === this && e - L > st.node.foul && !this.ahead.some((a) => a.node === st.node)) st.node.owner = null;
+      if (e >= L && i + 1 < this.steps.length) {
+        let e2 = e;
+        for (const old of this.steps.splice(i + 1)) {
+          e2 += old.edge.len;
+          if (old.edge.owner === this && !this.usesEdge(old.edge)) old.edge.owner = null;
+          if (old.node && old.node.owner === this) {
+            const left = old.node.foul - (e2 - L);
+            if (left <= 0) old.node.owner = null;
+            else this.lateNodes.push({ node: old.node, odo: this.odo + left });
+          }
+        }
+        break;
+      }
+      if (i + 1 < this.steps.length) e += this.steps[i + 1].edge.len;
+    }
+    if (this.lateNodes.length) {
+      this.lateNodes = this.lateNodes.filter((n) => {
+        if (this.odo < n.odo) return true;
+        if (n.node.owner === this && !this.ahead.some((a) => a.node === n.node) && !this.steps.some((s) => s.node === n.node)) n.node.owner = null;
+        return false;
+      });
+    }
+  }
+
+  /** Occupy the track under a train standing with its head at (edge, t, dir). */
+  placeAt(edge, t, dir) {
+    const steps = [{ edge, dir, node: dir > 0 ? edge.a : edge.b }];
+    let need = this.len - (dir > 0 ? t : edge.len - t);
+    let cur = steps[0];
+    while (need > 0) {
+      const pv = cur.edge.prev[cur.dir].filter((p) => this.allowEdge(p.edge) && p.edge.owner === null);
+      if (!pv.length) break;
+      const p = pv.find((q) => !q.edge.lane && !q.edge.line.branch) || pv[0];
+      cur = { edge: p.edge, dir: p.dir, node: p.dir > 0 ? p.edge.a : p.edge.b };
+      steps.push(cur);
+      need -= p.edge.len;
+    }
+    if (steps.some((s) => s.edge.owner && s.edge.owner !== this)) return false;
+    this.steps = steps;
+    this.s = t;
+    for (let i = 0; i < steps.length; i++) {
+      steps[i].edge.owner = this;
+      if (i < steps.length - 1 && steps[i].node) steps[i].node.owner = this;
     }
     return true;
   }
 
   reverse() {
-    this.s = this.tailS;
-    this.dir = -this.dir;
+    const tail = this.posAt(this.len);
+    for (const a of this.ahead) {
+      if (!this.steps.some((s) => s.edge === a.edge)) a.edge.owner = null;
+      if (a.node.owner === this) a.node.owner = null;
+    }
+    this.ahead = [];
+    const old = this.steps.slice(0, tail.i + 1);
+    const ns = [];
+    for (let k = old.length - 1; k >= 0; k--) ns.push({ edge: old[k].edge, dir: -old[k].dir, node: k > 0 ? old[k - 1].node : null });
+    this.steps = ns;
+    this.s = tail.t;
     this.cars.reverse();
     for (const c of this.cars) c.flip = !c.flip;
     this.layout();
     this.hornPrev.clear();
+    this.choice = null;
     this.events.push('reverse');
+  }
+
+  /* ---------- route look-ups (stations, crossings, horn points) ---------- */
+  routeItems(withSecondLap = false) {
+    const st0 = this.steps[0];
+    const items = [[st0.edge, st0.dir, this.s]];
+    for (const a of this.ahead) items.push([a.edge, a.dir, a.dir > 0 ? 0 : a.edge.len]);
+    if (withSecondLap) items.push([st0.edge, st0.dir, st0.dir > 0 ? 0 : st0.edge.len]);
+    return items;
+  }
+  nextStop() {
+    let acc = 0;
+    let best = null;
+    for (const [e, dir, from] of this.routeItems()) {
+      for (const sp of e.stops) {
+        const term = sp.st.kind === 'terminus';
+        if (!this.stopsAt(sp.st) && !term) continue;
+        let stopT = sp.t + (dir * this.len) / 2;
+        if (term && e.deadB && dir > 0) stopT = Math.min(stopT, e.len - 4);
+        const d = acc + (dir > 0 ? stopT - from : from - stopT);
+        if (d < -0.5) continue;
+        if (sp.st === this.lastStop && this.odo - this.lastStopOdo < this.len + 400) continue;
+        if (!best || d < best.d) best = { d: Math.max(0, d), kind: 'stop', st: sp.st };
+      }
+      acc += dir > 0 ? e.len - from : from;
+    }
+    return best;
+  }
+  /** Distance ahead (on the reserved route) to arc length sBase of line, or null. */
+  distTo(line, sBase, maxAhead = 600) {
+    let acc = 0;
+    for (const [e, dir, from] of this.routeItems(this.cfg.fixed)) {
+      if (acc > maxAhead) break;
+      if (e.line === line) {
+        let t = sBase - e.path.s0;
+        if (line.closed) t = mod(t, line.path.length);
+        if (t >= 0 && t <= e.len) {
+          const d = acc + (dir > 0 ? t - from : from - t);
+          if (d >= -0.5 && d <= maxAhead) return { d, dir };
+        }
+      }
+      acc += dir > 0 ? e.len - from : from;
+    }
+    return null;
+  }
+  /** Is arc length sBase of line under the train (with padding)? */
+  coversBase(line, sBase, pad = 0) {
+    let rem = this.len;
+    for (let i = 0; i < this.steps.length && rem > 0; i++) {
+      const st = this.steps[i];
+      const e = st.edge;
+      let a;
+      let b;
+      if (i === 0) {
+        const take = Math.min(rem, st.dir > 0 ? this.s : e.len - this.s);
+        [a, b] = st.dir > 0 ? [this.s - take, this.s] : [this.s, this.s + take];
+        rem -= take;
+      } else {
+        const take = Math.min(rem, e.len);
+        [a, b] = st.dir > 0 ? [e.len - take, e.len] : [0, take];
+        rem -= take;
+      }
+      if (e.line !== line) continue;
+      let t = sBase - e.path.s0;
+      if (line.closed) t = mod(t, line.path.length);
+      if (t >= a - pad && t <= b + pad) return true;
+    }
+    return false;
   }
 
   /* ---------- per frame ---------- */
@@ -543,12 +680,16 @@ export class Train {
   }
 
   move(dt) {
-    // user throttle: holds push the boost, letting go returns to the timetable speed
+    this.time += dt;
+    if (this.cfg.fixed) {
+      this.v = this.vmax;
+      this.advance(this.v * dt);
+      this.hornChecks();
+      return;
+    }
     if (this.input) this.boost = Math.max(-0.9, Math.min(0.9, this.boost + this.input * dt * 0.45));
     else this.boost += (0 - this.boost) * Math.min(1, dt * 0.35);
     if (Math.abs(this.boost) < 0.003 && !this.input) this.boost = 0;
-
-    this.decideLanes();
 
     if (this.state === 'dwell') {
       this.v = 0;
@@ -558,76 +699,92 @@ export class Train {
       this.state = 'hold';
       this.holdT = 0;
       const st = this.atStation;
-      if (st && st.kind === 'terminus' && (st.s < this.path.length / 2 ? this.dir < 0 : this.dir > 0)) this.reverse();
+      this.lastStop = st;
+      this.lastStopOdo = this.odo;
+      const dead = !this.steps[0].edge.next[this.steps[0].dir].length && this.headLeft() < 30;
+      if ((st && st.kind === 'terminus') || dead) this.reverse();
     }
+    this.extend();
     if (this.state === 'hold') {
       this.v = 0;
       this.holdT += dt;
-      if (!this.canDepart()) return;
+      if (this.authorityDist() < 25) {
+        this.holdReason = this.waitReason || 'signal';
+        return;
+      }
       this.state = 'run';
       this.holdReason = null;
-      if (this.atStation) {
-        this.lastStop = this.atStation;
-        this.events.push('depart');
-      }
+      if (this.atStation) this.events.push('depart');
       this.atStation = null;
     }
 
     const vcap = this.vmax * (1 + this.boost);
-    const tg = (this.target = this.nextTarget());
+    const D = this.authorityDist();
+    const tg = (this.target = this.nextStop());
     let vt = vcap;
+    vt = Math.min(vt, Math.sqrt(2 * DECEL * Math.max(0, D)));
     if (tg) vt = Math.min(vt, Math.sqrt(2 * DECEL * Math.max(0, tg.d)));
-    const ob = this.obstacle();
-    if (ob) vt = Math.min(vt, Math.sqrt(2 * DECEL * Math.max(0, ob.d - ob.m)));
-    // turnout speed limit when running into / through a loop
-    for (const z of this.line.zones) {
-      const lane = this.laneIn(z);
-      if (lane === 0) continue;
-      const inside = z.local(this.s) >= 0 || z.local(this.tailS) >= 0;
-      if (inside) vt = Math.min(vt, SWITCH_V);
-      else {
-        const d = this.distAhead(this.dir > 0 ? z.s0 : z.s1);
-        if (d >= 0) vt = Math.min(vt, Math.sqrt(SWITCH_V * SWITCH_V + 2 * DECEL * d));
-      }
+    // speed limits: through turnouts, on branch lines
+    for (const st of this.steps) vt = Math.min(vt, st.edge.vlim);
+    let acc0 = this.headLeft();
+    for (const a of this.ahead) {
+      if (a.edge.vlim < vt) vt = Math.min(vt, Math.sqrt(a.edge.vlim * a.edge.vlim + 2 * DECEL * acc0));
+      acc0 += a.edge.len;
     }
     const acc = ACCEL * (1 + Math.max(0, this.boost) * 0.8);
     if (this.v < vt) this.v = Math.min(vt, this.v + acc * dt);
     else this.v = Math.max(vt, this.v - DECEL * 2 * dt);
 
-    let step = this.v * dt;
-    if (ob) step = Math.min(step, Math.max(0, ob.d - ob.m * 0.5));
+    let step = Math.min(this.v * dt, Math.max(0, D));
     if (tg && (step >= tg.d - 0.02 || (tg.d < 0.3 && this.v < 0.5))) {
       step = Math.max(0, Math.min(step, tg.d));
-      if (tg.kind === 'stop') {
-        this.v = 0;
-        this.state = 'dwell';
-        this.atStation = tg.st;
-        this.dwell = DWELL[tg.st.kind] || 15;
-        this.events.push('arrive');
-      } else if (tg.kind === 'yield') {
-        this.v = 0;
-        this.state = 'hold';
-        this.holdT = 0;
-        this.holdReason = 'yield';
-      } else this.v = 0;
+      this.v = 0;
+      this.state = 'dwell';
+      this.atStation = tg.st;
+      this.dwell = DWELL[tg.st.kind] || 15;
+      this.events.push('arrive');
     }
-    const prevS = this.s;
-    this.s += this.dir * step;
-    this.s = this.closed ? this.path.wrap(this.s) : Math.min(this.path.length - 1, Math.max(1, this.s));
-    this.releaseLanes();
-    this.releaseSections();
-    this.hornChecks(prevS);
+    this.advance(step);
+    this.release();
+    this.hornChecks();
+  }
+
+  advance(step) {
+    this.odo += step;
+    this.s += this.steps[0].dir * step;
+    for (let guard = 0; guard < 8; guard++) {
+      const st = this.steps[0];
+      const over = st.dir > 0 ? this.s - st.edge.len : -this.s;
+      if (over <= 0) break;
+      let nx = this.ahead.shift();
+      if (!nx && this.cfg.fixed) {
+        const n = st.edge.next[st.dir][0];
+        nx = n && { edge: n.edge, dir: n.dir, node: n.node };
+      }
+      if (!nx) {
+        this.s = st.dir > 0 ? st.edge.len : 0;
+        break;
+      }
+      this.steps.unshift({ edge: nx.edge, dir: nx.dir, node: nx.node });
+      this.recent.push({ node: nx.node, time: this.time });
+      if (this.recent.length > 40) this.recent.shift();
+      this.s = nx.dir > 0 ? over : nx.edge.len - over;
+    }
+    if (this.cfg.fixed && this.steps.length > 3) this.steps.length = 3;
   }
 
   hornChecks() {
-    for (const hp of this.line.hornPoints) {
-      if (hp.dir && this.closed && hp.dir < 0) continue;
-      if (hp.dir && !this.closed && hp.dir !== this.dir) continue;
-      const d = this.distAhead(hp.s);
-      const prev = this.hornPrev.get(hp);
-      const th = hp.kind === 'tunnel' ? 280 : 330;
-      if (prev !== undefined && prev > th && d <= th && d > 0) this.events.push(hp.kind);
-      this.hornPrev.set(hp, d);
+    for (const line of this.rail.hornLines) {
+      for (const hp of line.hornPoints) {
+        const r = this.distTo(line, hp.s, 420);
+        let ok = !!r;
+        if (ok && hp.dir) ok = line.bidir ? hp.dir === r.dir : hp.dir > 0;
+        const d = ok ? r.d : 1e9;
+        const prev = this.hornPrev.get(hp);
+        const th = hp.kind === 'tunnel' ? 280 : 330;
+        if (prev !== undefined && prev > th && d <= th) this.events.push(hp.kind);
+        this.hornPrev.set(hp, d);
+      }
     }
     const tg = this.target;
     if (tg && tg.kind === 'stop') {
@@ -637,26 +794,27 @@ export class Train {
     }
   }
 
-  /** Is the point `offset` metres behind the head inside a tunnel? */
+  /** Is the point `offset` metres behind the head (negative: ahead) inside a tunnel? */
   inTunnel(offset = 0) {
-    const s = this.s - this.dir * offset;
-    const ss = this.closed ? this.path.wrap(s) : s;
-    return this.line.tunnels.some((t) => ss >= t.sa && ss <= t.sb);
+    const p = this.posAt(offset);
+    const s = p.edge.path.baseS(p.t);
+    return p.edge.line.tunnels.some((t) => s >= t.sa && s <= t.sb);
   }
 
   onBridge(bridges) {
-    return bridges.some((b) => b.line === this.line && (this.covers(b.s0) || this.covers(b.s1) || this.covers((b.s0 + b.s1) / 2)));
+    return bridges.some((b) => this.coversBase(b.line, b.s0) || this.coversBase(b.line, b.s1) || this.coversBase(b.line, (b.s0 + b.s1) / 2));
   }
 
   status() {
     if (this.state === 'dwell') return { kind: 'dwell', name: this.atStation.name, t: Math.ceil(this.dwell) };
-    if (this.state === 'hold') {
-      return { kind: 'hold', reason: this.holdReason, name: this.atStation?.name, other: this.yieldInfo?.train.name };
-    }
+    if (this.state === 'hold') return { kind: 'hold', reason: this.holdReason, name: this.atStation?.name, other: this.yieldInfo?.train.name };
+    if (this.yieldInfo && this.v < 0.5) return { kind: 'hold', reason: 'yield', other: this.yieldInfo.train.name };
+    if (this.yieldInfo) return { kind: 'toyield', other: this.yieldInfo.train.name };
     const tg = this.target;
-    if (tg && tg.kind === 'yield') return { kind: 'toyield', other: this.yieldInfo?.train.name };
     if (tg && tg.kind === 'stop') return { kind: tg.d < 900 ? 'near' : 'next', name: tg.st.name, d: tg.d };
-    if (tg && tg.kind === 'wait' && tg.d < 400) return { kind: 'wait' };
+    if (this.v < 0.5 && this.authorityDist() < 40) return { kind: 'wait', reason: this.waitReason };
+    const ln = this.line;
+    if (ln.branch || ln.region) return { kind: 'branch', name: ln.name };
     return { kind: 'run' };
   }
 }
@@ -748,16 +906,9 @@ export class Smoke {
 export class Railway {
   constructor(scene, world) {
     this.world = world;
+    this.graph = world.graph;
     this.trains = [];
-    // single-track sections of the mountain line: extended to the fouling points, with wait points
-    for (const line of world.lines) {
-      if (line.closed) continue;
-      const z = line.stations.find((s) => s.zone).zone;
-      z.foul = z.foul ?? z.ramp * 0.6;
-      const [s0, s1] = line.sections;
-      Object.assign(s0, { lo: -1e9, hi: z.s0 + z.foul, wait: { [-1]: z.s0 + z.foul + FOUL_MARGIN }, entered: false });
-      Object.assign(s1, { lo: z.s1 - z.foul, hi: 1e9, wait: { 1: z.s1 - z.foul - FOUL_MARGIN }, entered: false });
-    }
+    this.hornLines = world.lines.filter((l) => l.hornPoints && l.hornPoints.length);
     TRAIN_DEFS.forEach((cfg, i) => {
       const t = new Train(this, cfg, i);
       this.trains.push(t);
@@ -767,45 +918,48 @@ export class Railway {
     for (const t of this.trains) t.placeCars();
     this.smoke = new Smoke(scene);
     this._p = new THREE.Vector3();
-    this.smokeAcc = 0;
   }
 
   place(t) {
     const st0 = t.cfg.start;
-    const P = t.path;
+    const line = this.world[st0.line];
+    const E = this.graph.edges.filter((e) => e.line === line);
     if (st0.station) {
-      const st = t.line.stations.find((s) => s.name === st0.station);
-      t.dir = st0.dir || 1;
-      t.s = st.s + (t.dir * t.len) / 2;
-      if (st.zone) {
-        const lane = st.platformLanes.find((l) => l !== 0 && !st.zone.reserved.has(l)) ?? 0;
-        t.lanes.set(st.zone, { lane, entered: true });
-        if (lane) st.zone.reserved.set(lane, t);
+      const st = line.stations.find((s) => s.name === st0.station);
+      const dir = st0.dir || 1;
+      const cands = E.filter((e) => e.stops.some((x) => x.st === st) && (dir > 0 || !e.oneway));
+      for (const e of cands.sort((a, b) => (a.lane === 0) - (b.lane === 0))) {
+        if (e.owner || !t.allowEdge(e)) continue;
+        const sp = e.stops.find((x) => x.st === st);
+        let ht = sp.t + (dir * t.len) / 2;
+        if (st.kind === 'terminus' && e.deadB) ht = Math.min(ht, e.len - 4);
+        ht = Math.min(e.len, Math.max(0, ht));
+        if (t.placeAt(e, ht, dir)) {
+          t.state = 'dwell';
+          t.dwell = st0.dwell;
+          t.atStation = st;
+          return;
+        }
       }
-      t.state = 'dwell';
-      t.dwell = st0.dwell;
-      t.atStation = st;
-      if (!t.closed) {
-        const sec = t.line.sections.find((s) => t.s >= s.from - 1 && t.s <= s.to + 1);
-        sec.holder = t;
-        sec.entered = true;
-      }
-    } else {
-      let s = st0.at * P.length;
-      // never start inside a station zone
-      for (let k = 0; k < 10; k++) {
-        const z = t.line.zones.find((z) => z.local(s) >= 0 || z.local(s - t.len) >= 0);
-        if (!z) break;
-        s = z.s1 + t.len + 30;
-      }
-      t.s = P.wrap(s);
-      t.v = t.vmax * 0.8;
     }
+    // somewhere on the line, not in a station zone, on a free block
+    let s = (st0.at || 0) * line.path.length;
+    for (let k = 0; k < 60; k++, s += 90) {
+      const sb = line.closed ? line.path.wrap(s) : s;
+      const e = E.find((q) => !q.zone && !q.lane && sb >= q.path.s0 && sb <= q.path.s0 + q.len);
+      if (!e || e.owner) continue;
+      const tt = sb - e.path.s0;
+      if (tt < t.len * 0.3 && !line.solo) continue;
+      if (t.placeAt(e, tt, 1)) {
+        t.v = t.vmax * (t.cfg.fixed ? 1 : 0.6);
+        return;
+      }
+    }
+    console.warn('could not place', t.name);
   }
 
   update(dt, night) {
     for (const t of this.trains) t.update(dt);
-    // steam puffs from the chimney: faster beats when running
     if (dt > 0) {
       for (const t of this.trains) {
         for (const car of t.cars) {

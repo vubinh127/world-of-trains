@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { nightify } from './night.js';
-import { TrackPath, LanePath, PathField, sweep, frameAt, trackMatrix, beam, smooth, mulberry32, intersectPaths } from './track.js';
-import { MAP_SIZE, HALF, LAKE, WATER_Y, RING, HILL, BASIN, PLATFORM_Y, EDGE, PLATFORM_W, RIVER_PTS, ROADS, buildNetwork } from './layout.js';
+import { TrackPath, LanePath, PathField, sweep, frameAt, trackMatrix, beam, smooth, mulberry32, intersectPaths, toNonIndexed } from './track.js';
+import { MAP_SIZE, HALF, LAKE, WATER_Y, RING, HILL, BASIN, PLATFORM_Y, EDGE, PLATFORM_W, RIVER_PTS, ROADS, OVERPASS_Y, HSR_Z, HSR_PORTAL, HSR_Y, buildNetwork } from './layout.js';
+import { buildGraph } from './network.js';
 import { BuildingBatch, Occupancy, buildTown, stationBuilding, placeMatrix, signTexture } from './buildings.js';
 
 export { MAP_SIZE, HALF, LAKE, WATER_Y };
@@ -14,6 +15,9 @@ const TUNNEL_R = 3.9;
 const TUNNEL_WALL = 4.3;
 const ROAD_HALF = 4;
 const FOUL = 0.6; // fraction of the ramp after which two lanes are clear of each other
+const LANE_W = 3.6; // width of one traffic lane
+const OVER_FLAT = 18; // level part of a road bridge over the railway (each side of the track)
+const OVER_RAMP = 210; // length of each approach ramp
 
 function archShape(r, wall, bottom) {
   const s = new THREE.Shape();
@@ -28,12 +32,39 @@ function archShape(r, wall, bottom) {
 /* ------------------------------------------------------------------ */
 export function buildWorld(scene) {
   const rng = mulberry32(20261225);
-  const { lines, main, mountain } = buildNetwork();
+  const net = buildNetwork();
+  const { lines, junctions, main, mountain, metroA, metroB, hsr } = net;
+  const groundLines = lines.filter((l) => !l.elev && !l.hsr);
   const paths = lines.map((l) => l.path);
   for (const l of lines) for (const z of l.zones) z.foul = z.ramp * FOUL;
 
   const river = new TrackPath('Sông', RIVER_PTS, false);
-  const roads = ROADS.map((r) => ({ ...r, path: new TrackPath(r.name, r.pts, r.closed), half: ROAD_HALF, crossings: [] }));
+  const roads = ROADS.map((r) => ({ ...r, lanes: r.lanes || 1, base: r.base || 0, path: new TrackPath(r.name, r.pts, r.closed), half: (r.lanes || 1) * LANE_W + 0.4, crossings: [], overs: [] }));
+  // Dead-end streets: join each loose end onto the centre line of a nearby ground-level road
+  for (const r of roads) {
+    if (r.closed) continue;
+    const pts = r.pts.map((p) => p.slice());
+    for (const k of [0, pts.length - 1]) {
+      const [x, z] = pts[k];
+      let best = 45;
+      let bp = null;
+      for (const o of roads) {
+        if (o === r || o.base) continue;
+        const q = { x: 0, z: 0 };
+        for (let s = 0; s <= o.path.length; s += 1) {
+          o.path.sample(s, q);
+          const d = Math.hypot(q.x - x, q.z - z);
+          if (d < best) {
+            best = d;
+            bp = [q.x, q.z];
+          }
+        }
+      }
+      if (bp) pts[k] = bp;
+    }
+    r.pts = pts;
+    r.path = new TrackPath(r.name, pts, false);
+  }
   const trackField = new PathField(paths);
   const riverField = new PathField([river], 120);
   const roadField = new PathField(roads.map((r) => r.path), 120);
@@ -44,6 +75,11 @@ export function buildWorld(scene) {
     for (const st of line.stations) {
       stations.push(st);
       if (st.shared) continue;
+      if (st.elevated) {
+        // stations on the viaduct: no building, just keep the ground around the stair towers clear
+        if (!st.twin) st.site = { x: st.x, z: st.z, off: 0, depth: 8, keep: 34, r: 30 };
+        continue;
+      }
       const big = st.kind === 'big';
       const sg = st.buildingSide;
       let ext = 4;
@@ -118,9 +154,18 @@ export function buildWorld(scene) {
     const d = hn.d;
     let mask = smooth(16, 110, d);
     if (hn.path >= 0) {
-      for (const t of lines[hn.path].tunnels) {
+      const ln = lines[hn.path];
+      const LL = ln.path.length;
+      for (const t of ln.tunnels) {
+        const inside = hn.s >= t.sa && hn.s <= t.sb;
+        // deep inside a hidden tunnel (high-speed line in the mountains): leave the mountain alone
+        if (t.hidden && inside && Math.min(hn.s - t.sa, t.sb - hn.s) > 60) {
+          mask = 1;
+          break;
+        }
         // near a tunnel the track runs in a narrow cutting so the portal face stays small
-        const ds = Math.max(0, t.sa - hn.s, hn.s - t.sb);
+        let ds = inside ? 0 : Math.min(Math.abs(hn.s - t.sa), Math.abs(hn.s - t.sb));
+        if (ln.closed && !inside) ds = Math.min(ds, LL - Math.abs(hn.s - t.sa), LL - Math.abs(hn.s - t.sb));
         const k = smooth(260, 80, ds);
         if (k > 0) mask += (smooth(10, 42, d) - mask) * k;
       }
@@ -225,8 +270,10 @@ export function buildWorld(scene) {
   const sleeperMat = new THREE.MeshStandardMaterial({ color: 0x5b4636, roughness: 0.95 });
   const tracks = [];
   for (const line of lines) {
-    tracks.push({ path: line.path, closed: line.closed, low: false });
-    for (const z of line.zones) for (const lane of z.lanes) tracks.push({ path: new LanePath(line.path, z, lane), closed: false, low: true });
+    const yAt = (s) => line.yAt(s);
+    const ranges = line.visible || [[0, line.path.length]];
+    for (const [a, b] of ranges) tracks.push({ path: line.path, s0: a, s1: b, closed: line.closed && !line.visible, low: false, yAt, slab: !!line.elev || !!line.hsr, third: !!line.metro, branch: !!line.branch });
+    for (const z of line.zones) for (const lane of z.lanes) tracks.push({ path: new LanePath(line.path, z, lane), s0: 0, s1: z.len, closed: false, low: true, yAt: (t) => line.yAt(z.s0 + t) });
   }
   const ballastGeos = [];
   const railGeos = [];
@@ -234,19 +281,37 @@ export function buildWorld(scene) {
   const SLEEPER_GAP = 0.65;
   for (const tr of tracks) {
     const top = tr.low ? 0.3 : 0.32;
-    const opts = { closed: tr.closed, step: 2 };
-    ballastGeos.push(sweep(tr.path, opts, [[-3.2, 0], [-2.1, top], [2.1, top], [3.2, 0]]));
+    const range = { s0: tr.s0, s1: tr.s1, closed: tr.closed };
+    // on a viaduct the ballast bed is narrower and sits on the deck
+    const bw = tr.slab ? [2.0, 1.6] : [3.2, 2.1];
+    ballastGeos.push(sweep(tr.path, { ...range, step: 2 }, (s) => {
+      const Y = tr.yAt(s);
+      return [[-bw[0], Y], [-bw[1], Y + top], [bw[1], Y + top], [bw[0], Y]];
+    }));
+    // rail: foot, web and head, so it reads as a real rail profile up close
     for (const o of [-0.7175, 0.7175]) {
-      railGeos.push(sweep(tr.path, { closed: tr.closed, step: 1.5 }, [[o - 0.04, 0.44], [o - 0.04, 0.6], [o + 0.04, 0.6], [o + 0.04, 0.44]]));
+      railGeos.push(
+        sweep(tr.path, { ...range, step: 1.5 }, (s) => {
+          const Y = tr.yAt(s);
+          return [
+            [o - 0.075, Y + 0.44], [o - 0.075, Y + 0.46], [o - 0.012, Y + 0.48], [o - 0.012, Y + 0.56], [o - 0.036, Y + 0.565], [o - 0.036, Y + 0.6],
+            [o + 0.036, Y + 0.6], [o + 0.036, Y + 0.565], [o + 0.012, Y + 0.56], [o + 0.012, Y + 0.48], [o + 0.075, Y + 0.46], [o + 0.075, Y + 0.44],
+          ];
+        })
+      );
     }
-    const n = Math.floor(tr.path.length / SLEEPER_GAP);
+    // metro: third rail on insulators beside the running rails
+    if (tr.third) railGeos.push(sweep(tr.path, { ...range, step: 2 }, (s) => { const Y = tr.yAt(s); return [[1.38, Y + 0.5], [1.38, Y + 0.62], [1.5, Y + 0.62], [1.5, Y + 0.5]]; }));
+    const n = Math.floor((tr.s1 - tr.s0) / SLEEPER_GAP);
     const p = { x: 0, z: 0 };
     const t = { x: 0, z: 0 };
-    for (let i = tr.low ? 20 : 0; i < (tr.low ? n - 20 : n); i++) {
-      const s = i * SLEEPER_GAP;
+    // no sleepers where a loop or a branch still overlaps the track it leaves
+    const skip = tr.low || tr.branch ? 20 : 0;
+    for (let i = skip; i < n - skip; i++) {
+      const s = tr.s0 + i * SLEEPER_GAP;
       tr.path.sample(s, p);
       tr.path.tangent(s, t);
-      sleeperItems.push(p.x, top + 0.07, p.z, Math.atan2(t.x, t.z));
+      sleeperItems.push(p.x, tr.yAt(s) + top + 0.07, p.z, Math.atan2(t.x, t.z));
     }
   }
   const ballast = new THREE.Mesh(mergeGeometries(ballastGeos), ballastMat);
@@ -275,7 +340,7 @@ export function buildWorld(scene) {
   {
     const geos = [];
     const P = mountain.path;
-    for (const [s, k] of [[0.5, -1], [P.length - 0.5, 1]]) {
+    for (const [s, k] of [[P.length - 0.5, 1]]) {
       const M = trackMatrix(P, s);
       for (const sx of [-0.72, 0.72]) {
         geos.push(new THREE.BoxGeometry(0.2, 1.3, 0.2).translate(sx, 0.95, k * 0.3).applyMatrix4(M));
@@ -288,11 +353,102 @@ export function buildWorld(scene) {
     scene.add(bs);
   }
 
-  /* ---------- Bridges (wherever a track crosses the river) ---------- */
+  let hsrPortals = null;
+  /* ---------- Metro viaduct: box girder deck on round piers, wider at the stations ---------- */
   const concreteMat = new THREE.MeshStandardMaterial({ color: 0xa29d93, roughness: 0.95, side: THREE.DoubleSide });
+  const groundTrackField = new PathField(groundLines.map((l) => l.path), 120);
+  const groundRoadField = new PathField(roads.filter((r) => !r.base).map((r) => r.path), 120);
+  const viaducts = [];
+  {
+    const C = metroA.centre;
+    const L = C.length;
+    const Y = metroA.elev;
+    const stS = metroA.stations.map((st) => ({ s: C.project(st.x, st.z), half: st.half }));
+    // how far the deck is widened for platforms at arc length s (0..1)
+    const widen = (s) => {
+      let k = 0;
+      for (const st of stS) {
+        let ds = Math.abs(s - st.s);
+        ds = Math.min(ds, L - ds);
+        k = Math.max(k, smooth(st.half + 16, st.half + 4, ds));
+      }
+      return k;
+    };
+    const deckGeo = sweep(C, { closed: true, step: 2 }, (s) => {
+      const W = 4.45 + 4.3 * widen(s);
+      return [
+        [-W - 0.25, Y + 1.1], [-W - 0.25, Y - 0.35], [-2.7, Y - 1.9], [2.7, Y - 1.9], [W + 0.25, Y - 0.35], [W + 0.25, Y + 1.1],
+        [W, Y + 1.1], [W, Y], [-W, Y], [-W, Y + 1.1], [-W - 0.25, Y + 1.1],
+      ];
+    });
+    const deck = new THREE.Mesh(deckGeo, concreteMat);
+    deck.castShadow = deck.receiveShadow = true;
+    deck.name = 'viaduct';
+    scene.add(deck);
+    const pierGeos = [];
+    const f0 = { d: 0, path: -1, s: 0 };
+    for (let s = 0; s < L; s += 30) {
+      const { p } = frameAt(C, s);
+      // leave a gap wherever the pier would stand on a railway or a road
+      if (groundTrackField.nearest(p.x, p.z, f0).d < 6 || groundRoadField.dist(p.x, p.z) < 7) continue;
+      const g = height(p.x, p.z) - 0.5;
+      const top = Y - 1.9;
+      const M = trackMatrix(C, s);
+      const k = widen(s);
+      pierGeos.push(new THREE.CylinderGeometry(0.95, 1.1, top - 0.9 - g, 20).translate(0, (g + top - 0.9) / 2, 0).applyMatrix4(M));
+      // hammerhead cap, tapered
+      const cap = new THREE.CylinderGeometry(1, 1, 1, 4, 1).rotateY(Math.PI / 4);
+      const capW = 6 + 9 * k;
+      cap.scale(capW / Math.SQRT2, 1.0, 2.4 / Math.SQRT2).translate(0, top - 0.5, 0);
+      pierGeos.push(cap.applyMatrix4(M));
+      pierGeos.push(new THREE.CylinderGeometry(capW / 2 - 0.4, 1.0, 0.9, 4, 1).rotateY(Math.PI / 4).scale(1, 1, 0.35).translate(0, top - 1.45, 0).applyMatrix4(M));
+    }
+    const piers = new THREE.Mesh(mergeGeometries(toNonIndexed(pierGeos)), concreteMat);
+    piers.castShadow = piers.receiveShadow = true;
+    scene.add(piers);
+    viaducts.push({ path: C, y: Y });
+  }
+
+  /* ---------- High-speed line: viaduct across the valley, portals into the mountains ---------- */
+  {
+    const X = HSR_PORTAL;
+    const C = new TrackPath('HSR', [[-X - 90, HSR_Z], [-X, HSR_Z], [0, HSR_Z], [X, HSR_Z], [X + 90, HSR_Z]], false);
+    const q = { x: 0, z: 0 };
+    const yC = (s) => {
+      C.sample(s, q);
+      return HSR_Y * smooth(X - 20, X - 340, Math.abs(q.x));
+    };
+    const sW = C.project(-X, HSR_Z);
+    const sE = C.project(X, HSR_Z);
+    const deck = new THREE.Mesh(
+      sweep(C, { s0: sW, s1: sE, step: 3, flat: true }, (s) => {
+        const Y = yC(s);
+        return [[-4.7, Y + 1.0], [-4.7, Y - 0.3], [-2.6, Y - 1.8], [2.6, Y - 1.8], [4.7, Y - 0.3], [4.7, Y + 1.0], [4.45, Y + 1.0], [4.45, Y], [-4.45, Y], [-4.45, Y + 1.0]];
+      }),
+      concreteMat
+    );
+    deck.castShadow = deck.receiveShadow = true;
+    scene.add(deck);
+    const pg = [];
+    for (let s = sW + 30; s < sE - 30; s += 32) {
+      const Y = yC(s);
+      if (Y < 3) continue;
+      C.sample(s, q);
+      const g = height(q.x, q.z) - 0.5;
+      const M = trackMatrix(C, s);
+      pg.push(new THREE.CylinderGeometry(1, 1.1, Y - 2.6 - g, 20).scale(1.6, 1, 1).translate(0, (g + Y - 2.6) / 2, 0).applyMatrix4(M));
+      pg.push(new THREE.BoxGeometry(7.2, 0.9, 2.4).translate(0, Y - 2.25, 0).applyMatrix4(M));
+    }
+    const pm = new THREE.Mesh(mergeGeometries(toNonIndexed(pg)), concreteMat);
+    pm.castShadow = pm.receiveShadow = true;
+    scene.add(pm);
+    hsrPortals = { C, sW, sE };
+  }
+
+  /* ---------- Bridges (wherever a track crosses the river) ---------- */
   const steelMat = new THREE.MeshStandardMaterial({ color: 0x8a3427, roughness: 0.55, metalness: 0.4 });
   const bridges = [];
-  for (const line of lines) {
+  for (const line of groundLines) {
     const path = line.path;
     const q = { x: 0, z: 0 };
     let start = null;
@@ -411,17 +567,68 @@ export function buildWorld(scene) {
     }
   }
   if (tLampGeos.length) scene.add(new THREE.Mesh(mergeGeometries(tLampGeos), new THREE.MeshBasicMaterial({ color: 0xffd58a })));
+  // double-track portals of the high-speed line, a short dark bore and a hill lid over it
+  {
+    const { C, sW, sE } = hsrPortals;
+    const R = 6.2;
+    const WALL = 3.2;
+    const offsets = [];
+    for (let o = -LID_W; o <= LID_W + 0.01; o += 2) offsets.push(o);
+    for (const [s, out, a, b, name] of [[sE, -1, sE, C.length, 'Hầm Xuyên Núi Đông'], [sW, 1, 0, sW, 'Hầm Xuyên Núi Tây']]) {
+      const lidGeo = sweep(C, { s0: a, s1: b, step: 4 }, (ss, p, nx, nz) => {
+        const prof = [[-LID_W - 2, lidY(p.x - nx * LID_W, p.z - nz * LID_W, LID_W) - 3]];
+        for (const o of offsets) prof.push([o, Math.max(lidY(p.x + nx * o, p.z + nz * o, Math.abs(o)), Math.abs(o) < R + 2 ? WALL + R + 3 : -50)]);
+        prof.push([LID_W + 2, lidY(p.x + nx * LID_W, p.z + nz * LID_W, LID_W) - 3]);
+        return prof;
+      });
+      colorize(lidGeo);
+      const lid = new THREE.Mesh(lidGeo, terrainMat);
+      lid.castShadow = lid.receiveShadow = true;
+      scene.add(lid);
+      const arch = [[-R, -0.3]];
+      for (let i = 0; i <= 12; i++) {
+        const ang = Math.PI - (i / 12) * Math.PI;
+        arch.push([Math.cos(ang) * R, WALL + Math.sin(ang) * R]);
+      }
+      arch.push([R, -0.3]);
+      scene.add(new THREE.Mesh(sweep(C, { s0: a, s1: b, step: 3 }, arch), boreMat));
+      const { p, n } = frameAt(C, s);
+      const shape = new THREE.Shape();
+      const top = offsets.map((o) => [o, Math.max(lidY(p.x + n.x * o, p.z + n.z * o, Math.abs(o)), WALL + R + 3)]);
+      const bottom = offsets.map((o) => [o, Math.min(height(p.x + n.x * o, p.z + n.z * o) - 1, -0.9)]).reverse();
+      shape.moveTo(top[0][0], top[0][1]);
+      for (const [o, y] of top.slice(1)) shape.lineTo(o, y);
+      for (const [o, y] of bottom) shape.lineTo(o, y);
+      shape.holes.push(archShape(R, WALL, -0.6));
+      const face = new THREE.Mesh(new THREE.ShapeGeometry(shape, 8), faceMat);
+      face.applyMatrix4(trackMatrix(C, s));
+      scene.add(face);
+      const ringShape = archShape(R + 1.3, WALL, -0.6);
+      ringShape.holes.push(archShape(R, WALL, -0.6));
+      const ringGeo = new THREE.ExtrudeGeometry(ringShape, { depth: 1.2, bevelEnabled: false, curveSegments: 20 });
+      ringGeo.translate(0, 0, out > 0 ? 0 : -1.2);
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.applyMatrix4(trackMatrix(C, s));
+      ring.castShadow = ring.receiveShadow = true;
+      scene.add(ring);
+      const plate = new THREE.Mesh(new THREE.PlaneGeometry(6.4, 1.0), new THREE.MeshBasicMaterial({ map: signTexture(name, { bg: '#3d3a36', fg: '#f1e7c9' }) }));
+      plate.applyMatrix4(new THREE.Matrix4().makeRotationY(out > 0 ? 0 : Math.PI).setPosition(0, WALL + R + 0.9, out > 0 ? 1.25 : -1.25));
+      plate.applyMatrix4(trackMatrix(C, s));
+      scene.add(plate);
+    }
+  }
 
   const inTunnel = (line, s, pad = 0) => line.tunnels.some((t) => s > t.sa - pad && s < t.sb + pad);
+  const wire = (path, y, closed) => sweep(path, { closed, step: 6 }, [[-0.025, y - 0.025], [0.025, y - 0.025], [0.025, y + 0.025], [-0.025, y + 0.025]]);
   const zoneAt = (line, s) => line.zones.find((z) => z.local(s) >= 0);
 
-  /* ---------- Overhead line (catenary) on the electrified main line ---------- */
-  {
-    const P = main.path;
-    const mastGeos = [];
-    const wireGeos = [];
-    const steel = new THREE.MeshStandardMaterial({ color: 0x7d838a, roughness: 0.5, metalness: 0.6 });
-    const wireMat = new THREE.MeshStandardMaterial({ color: 0x3b3027, roughness: 0.5, metalness: 0.5 });
+  /* ---------- Overhead line (catenary) on the electrified lines ---------- */
+  const mastGeos = [];
+  const wireGeos = [];
+  const fq = { d: 0, path: -1, s: 0 };
+  for (const line of groundLines.filter((l) => l.electric)) {
+    const P = line.path;
+    const li = lines.indexOf(line);
     const extent = (z) => {
       let l = -3.8;
       let r = 3.8;
@@ -439,10 +646,10 @@ export function buildWorld(scene) {
       }
       return [l, r];
     };
-    for (let s = 0; s < P.length; s += 55) {
-      if (inTunnel(main, s, 6)) continue;
+    for (let s = line.closed ? 0 : 30; s < P.length - (line.closed ? 0 : 30); s += 55) {
+      if (inTunnel(line, s, 6)) continue;
       const M = trackMatrix(P, s);
-      const z = zoneAt(main, s);
+      const z = zoneAt(line, s);
       if (z) {
         const [l, r] = extent(z);
         for (const o of [l, r]) mastGeos.push(new THREE.BoxGeometry(0.35, 7.6, 0.35).translate(o, 3.8, 0).applyMatrix4(M));
@@ -452,19 +659,35 @@ export function buildWorld(scene) {
           mastGeos.push(new THREE.BoxGeometry(0.05, 1.35, 0.05).translate(off, 6.6, 0).applyMatrix4(M));
         }
       } else {
+        // no mast where it would stand on another track (junctions)
+        const mp = new THREE.Vector3(-3.7, 0, 0).applyMatrix4(M);
+        trackField.nearest(mp.x, mp.z, fq);
+        if (fq.path !== li && fq.d < 3.2) continue;
         mastGeos.push(new THREE.BoxGeometry(0.3, 7.4, 0.3).translate(-3.7, 3.7, 0).applyMatrix4(M));
         mastGeos.push(new THREE.BoxGeometry(4.3, 0.12, 0.12).translate(-1.6, 6.95, 0).applyMatrix4(M));
         mastGeos.push(beam(new THREE.Vector3(-3.6, 6.2, 0), new THREE.Vector3(0.2, 6.95, 0), 0.08).applyMatrix4(M));
         mastGeos.push(new THREE.BoxGeometry(0.05, 1.0, 0.05).translate(0, 6.42, 0).applyMatrix4(M));
       }
     }
-    const wire = (path, y, closed) => sweep(path, { closed, step: 6 }, [[-0.025, y - 0.025], [0.025, y - 0.025], [0.025, y + 0.025], [-0.025, y + 0.025]]);
-    wireGeos.push(wire(P, 5.9, true), wire(P, 6.9, true));
-    for (const z of main.zones) for (const lane of z.lanes) wireGeos.push(wire(new LanePath(P, z, lane), 5.9, false), wire(new LanePath(P, z, lane), 6.9, false));
-    const masts = new THREE.Mesh(mergeGeometries(mastGeos), steel);
+    wireGeos.push(wire(P, 5.9, line.closed), wire(P, 6.9, line.closed));
+    for (const z of line.zones) for (const lane of z.lanes) wireGeos.push(wire(new LanePath(P, z, lane), 5.9, false), wire(new LanePath(P, z, lane), 6.9, false));
+  }
+  // high-speed line: masts on the outer edge of the viaduct, wires following the rail level
+  for (const [a, b] of hsr.visible) {
+    for (let s = a + 25; s < b - 10; s += 50) {
+      const M = trackMatrix(hsr.path, s);
+      const Y = hsr.yAt(s);
+      mastGeos.push(new THREE.BoxGeometry(0.3, 7.6, 0.3).translate(3.5, Y + 3.8, 0).applyMatrix4(M));
+      mastGeos.push(new THREE.BoxGeometry(4.0, 0.12, 0.12).translate(1.6, Y + 6.95, 0).applyMatrix4(M));
+      mastGeos.push(new THREE.BoxGeometry(0.05, 1.0, 0.05).translate(0, Y + 6.42, 0).applyMatrix4(M));
+    }
+    for (const y of [5.9, 6.9]) wireGeos.push(sweep(hsr.path, { s0: a, s1: b, step: 6 }, (s) => { const Y = hsr.yAt(s) + y; return [[-0.025, Y - 0.025], [0.025, Y - 0.025], [0.025, Y + 0.025], [-0.025, Y + 0.025]]; }));
+  }
+  {
+    const masts = new THREE.Mesh(mergeGeometries(mastGeos), new THREE.MeshStandardMaterial({ color: 0x7d838a, roughness: 0.5, metalness: 0.6 }));
     masts.castShadow = true;
     scene.add(masts);
-    scene.add(new THREE.Mesh(mergeGeometries(wireGeos), wireMat));
+    scene.add(new THREE.Mesh(mergeGeometries(wireGeos), new THREE.MeshStandardMaterial({ color: 0x3b3027, roughness: 0.5, metalness: 0.5 })));
   }
 
   /* ---------- Stations: platforms, canopies, lamps, signs, buildings ---------- */
@@ -481,8 +704,11 @@ export function buildWorld(scene) {
   const edgeGeos = [];
   const canopyGeos = [];
   const bridgeGeos = [];
+  const stairGeos = [];
+  const glassGeos = [];
   for (const line of lines) {
     const P = line.path;
+    const Y = line.elev || 0;
     for (const st of line.stations) {
       if (st.shared) continue;
       const big = st.kind === 'big';
@@ -492,30 +718,53 @@ export function buildWorld(scene) {
         const o0 = pl.lane + pl.side * EDGE;
         const o1 = pl.island ? pl.island - EDGE : pl.lane + pl.side * (EDGE + PLATFORM_W);
         const sg = Math.sign(o1 - o0);
-        platGeos.push(sweep(P, { s0, s1, step: 3 }, [[o0, 0], [o0, PLATFORM_Y], [o1, PLATFORM_Y], [o1, 0]]));
-        edgeGeos.push(sweep(P, { s0, s1, step: 3 }, [[o0 + sg * 0.05, PLATFORM_Y + 0.012], [o0 + sg * 0.45, PLATFORM_Y + 0.012]]));
-        if (pl.island) edgeGeos.push(sweep(P, { s0, s1, step: 3 }, [[o1 - 0.45, PLATFORM_Y + 0.012], [o1 - 0.05, PLATFORM_Y + 0.012]]));
+        platGeos.push(sweep(P, { s0, s1, step: 3 }, [[o0, Y], [o0, Y + PLATFORM_Y], [o1, Y + PLATFORM_Y], [o1, Y]]));
+        edgeGeos.push(sweep(P, { s0, s1, step: 3 }, [[o0 + sg * 0.05, Y + PLATFORM_Y + 0.012], [o0 + sg * 0.45, Y + PLATFORM_Y + 0.012]]));
+        if (pl.island) edgeGeos.push(sweep(P, { s0, s1, step: 3 }, [[o1 - 0.45, Y + PLATFORM_Y + 0.012], [o1 - 0.05, Y + PLATFORM_Y + 0.012]]));
         const mid = (o0 + o1) / 2;
-        const ch = big ? st.half * 0.55 : st.half * 0.4;
-        canopyGeos.push(sweep(P, { s0: st.s - ch, s1: st.s + ch, step: 3 }, [[o0 + sg * 0.2, PLATFORM_Y + 3.6], [mid, PLATFORM_Y + 3.95], [o1 - sg * 0.2, PLATFORM_Y + 3.6]]));
+        const ch = big ? st.half * 0.55 : st.elevated ? st.half * 0.85 : st.half * 0.4;
+        if (st.elevated) {
+          // metro: one curved roof over the platform and the track, glass screen at the back
+          const oc = pl.lane - pl.side * 2.4;
+          canopyGeos.push(sweep(P, { s0: st.s - ch, s1: st.s + ch, step: 3 }, [[oc, Y + 5.6], [mid - sg * 1.5, Y + PLATFORM_Y + 4.7], [o1 + sg * 0.3, Y + PLATFORM_Y + 3.7]]));
+          for (let ds = -ch + 2; ds <= ch - 2; ds += 7) {
+            const M = trackMatrix(P, st.s + ds);
+            postGeos.push(new THREE.CylinderGeometry(0.14, 0.14, 3.8, 10).translate(o1 - sg * 0.3, Y + PLATFORM_Y + 1.9, 0).applyMatrix4(M));
+          }
+        } else canopyGeos.push(sweep(P, { s0: st.s - ch, s1: st.s + ch, step: 3 }, [[o0 + sg * 0.2, Y + PLATFORM_Y + 3.6], [mid, Y + PLATFORM_Y + 3.95], [o1 - sg * 0.2, Y + PLATFORM_Y + 3.6]]));
         for (let ds = -ch + 2; ds <= ch - 2; ds += 9) {
           const M = trackMatrix(P, st.s + ds);
-          postGeos.push(new THREE.CylinderGeometry(0.12, 0.12, 3.8, 8).translate(mid, PLATFORM_Y + 1.9, 0).applyMatrix4(M));
-          bulbGeos.push(new THREE.BoxGeometry(0.6, 0.1, 0.5).translate(mid, PLATFORM_Y + 3.55, 0).applyMatrix4(M));
-          if (Math.abs(ds % 18) < 1) benchGeos.push(new THREE.BoxGeometry(0.5, 0.45, 2.0).translate(mid + sg * 0.9, PLATFORM_Y + 0.25, 0).applyMatrix4(M));
+          if (!st.elevated) postGeos.push(new THREE.CylinderGeometry(0.12, 0.12, 3.8, 8).translate(mid, Y + PLATFORM_Y + 1.9, 0).applyMatrix4(M));
+          bulbGeos.push(new THREE.BoxGeometry(0.6, 0.1, 0.5).translate(mid, Y + PLATFORM_Y + 3.55, 0).applyMatrix4(M));
+          if (Math.abs(ds % 18) < 1) benchGeos.push(new THREE.BoxGeometry(0.5, 0.45, 2.0).translate(mid + sg * 0.9, Y + PLATFORM_Y + 0.25, 0).applyMatrix4(M));
         }
-        for (const ds of [-st.half + 6, -ch - 10, ch + 10, st.half - 6]) {
+        for (const ds of st.elevated ? [] : [-st.half + 6, -ch - 10, ch + 10, st.half - 6]) {
           const M = trackMatrix(P, st.s + ds);
-          postGeos.push(new THREE.CylinderGeometry(0.08, 0.1, 5, 6).translate(mid, PLATFORM_Y + 2.5, 0).applyMatrix4(M));
-          bulbGeos.push(new THREE.BoxGeometry(0.9, 0.2, 0.45).translate(mid, PLATFORM_Y + 5.05, 0).applyMatrix4(M));
+          postGeos.push(new THREE.CylinderGeometry(0.08, 0.1, 5, 6).translate(mid, Y + PLATFORM_Y + 2.5, 0).applyMatrix4(M));
+          bulbGeos.push(new THREE.BoxGeometry(0.9, 0.2, 0.45).translate(mid, Y + PLATFORM_Y + 5.05, 0).applyMatrix4(M));
+        }
+        if (st.elevated) {
+          // stair and lift tower from the street up to the platform, with a short bridge across
+          const M = trackMatrix(P, st.s + st.half * 0.45);
+          const H = Y + PLATFORM_Y + 3.2;
+          const ox = o1 + sg * 4.2;
+          const gy = height(st.x, st.z) - 0.5;
+          stairGeos.push(new THREE.BoxGeometry(5.0, H - gy, 7.0).translate(ox, (H + gy) / 2, 0).applyMatrix4(M));
+          stairGeos.push(new THREE.BoxGeometry(5.6, 0.35, 7.6).translate(ox, H + 0.17, 0).applyMatrix4(M));
+          stairGeos.push(new THREE.BoxGeometry(3.4, 0.4, 3.0).translate((o1 + ox) / 2 - sg * 0.3, Y + PLATFORM_Y - 0.2, 0).applyMatrix4(M));
+          for (const dz of [-1.5, 1.5]) stairGeos.push(new THREE.BoxGeometry(3.4, 2.6, 0.12).translate((o1 + ox) / 2 - sg * 0.3, Y + PLATFORM_Y + 1.3, dz).applyMatrix4(M));
+          const wp = new THREE.Vector3(ox, 0, 0).applyMatrix4(M);
+          occ.mark(wp.x, wp.z, 0, 9, 9);
+          // glass screen along the back of the platform
+          glassGeos.push(sweep(P, { s0: st.s - ch, s1: st.s + ch, step: 3 }, [[o1 + sg * 0.05, Y + PLATFORM_Y], [o1 + sg * 0.05, Y + PLATFORM_Y + 2.6]]));
         }
         // station name boards hanging under the canopy, both directions
-        const tex = signTexture(st.name);
+        const tex = signTexture(st.name, st.elevated ? { bg: '#5b2c83', fg: '#ffffff' } : undefined);
         const signMat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide });
         for (const ds of [-ch * 0.5, ch * 0.5]) {
           const { p, t, n } = frameAt(P, st.s + ds);
           const sign = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 1.0), signMat);
-          sign.position.set(p.x + n.x * mid, PLATFORM_Y + 2.85, p.z + n.z * mid);
+          sign.position.set(p.x + n.x * mid, Y + PLATFORM_Y + 2.85, p.z + n.z * mid);
           sign.rotation.y = Math.atan2(t.x, t.z);
           scene.add(sign);
         }
@@ -541,6 +790,7 @@ export function buildWorld(scene) {
         }
         bridgeGeos.push(new THREE.BoxGeometry(2.6, 7.6, 3.4).translate(l, 3.8, 0).applyMatrix4(M));
       }
+      if (st.elevated) continue;
       // station building, facing the tracks
       const f = frameAt(P, st.s);
       const sg = st.buildingSide;
@@ -567,12 +817,26 @@ export function buildWorld(scene) {
   addMerged(bulbGeos, bulbMat, false);
   addMerged(benchGeos, new THREE.MeshStandardMaterial({ color: 0x7a4a2a, roughness: 0.8 }));
   addMerged(bridgeGeos, new THREE.MeshStandardMaterial({ color: 0x6f8fa6, roughness: 0.6, metalness: 0.3 }));
+  addMerged(stairGeos, new THREE.MeshStandardMaterial({ color: 0xd9d4ca, roughness: 0.8 }));
+  if (glassGeos.length) {
+    const g = new THREE.Mesh(mergeGeometries(glassGeos), new THREE.MeshStandardMaterial({ color: 0x9fc4d6, roughness: 0.1, metalness: 0.3, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false }));
+    scene.add(g);
+  }
 
   /* ---------- Roads, level crossings ---------- */
   const crossings = [];
   for (const road of roads) {
-    for (const line of lines) {
+    // the expressway flies over everything; nothing to do
+    if (road.base) {
+      road.y = () => road.base;
+      continue;
+    }
+    for (const line of groundLines) {
       for (const hit of intersectPaths(line.path, road.path, 4)) {
+        if ((road.overpass || []).some(([x, z]) => Math.hypot(hit.x - x, hit.z - z) < 40)) {
+          road.overs.push({ line, sRoad: hit.sb, sLine: hit.sa, x: hit.x, z: hit.z });
+          continue;
+        }
         const bad = zoneAt(line, hit.sa) || inTunnel(line, hit.sa, 30) || bridges.some((b) => b.line === line && hit.sa > b.s0 - 20 && hit.sa < b.s1 + 20);
         if (bad) {
           console.warn('Level crossing skipped (zone/tunnel/bridge):', road.name, line.name, Math.round(hit.x), Math.round(hit.z));
@@ -589,7 +853,16 @@ export function buildWorld(scene) {
       for (const c of road.crossings) {
         let ds = Math.abs(s - c.sRoad);
         if (road.closed) ds = Math.min(ds, L - ds);
-        y = Math.max(y, 0.1 + 0.47 * smooth(26, 8, ds));
+        // level crossing: the road rises gently to rail-head level and stays flat across the track,
+        // so the rails show in the crossing panels instead of disappearing under the asphalt
+        const flat = 3.4 / Math.max(0.35, c.sin) + 1.5;
+        y = Math.max(y, 0.1 + 0.46 * smooth(flat + 18, flat, ds));
+      }
+      // road bridge over the railway: level on top, long ramps either side
+      for (const o of road.overs) {
+        let ds = Math.abs(s - o.sRoad);
+        if (road.closed) ds = Math.min(ds, L - ds);
+        y = Math.max(y, 0.1 + (OVERPASS_Y - 0.1) * smooth(OVER_FLAT + OVER_RAMP, OVER_FLAT, ds));
       }
       return y;
     };
@@ -604,7 +877,7 @@ export function buildWorld(scene) {
   /* ---------- Houses ---------- */
   const villages = [];
   for (const st of stations) {
-    if (st.kind === 'big' || st.shared) continue;
+    if (st.kind === 'big' || st.shared || st.elevated) continue;
     villages.push({ x: st.site.x, z: st.site.z, r: 170, n: 14 + Math.floor(rng() * 8) });
   }
   const houseCount = buildTown({
@@ -711,10 +984,18 @@ export function buildWorld(scene) {
   }
   scene.add(clouds);
 
+  const graph = buildGraph(lines, junctions);
   return {
+    ...net,
+    graph,
     lines,
     main,
     mountain,
+    metroA,
+    metroB,
+    viaducts,
+    groundTrackField,
+    groundRoadField,
     paths,
     river,
     roads,

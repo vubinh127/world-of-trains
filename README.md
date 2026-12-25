@@ -4,31 +4,40 @@ Thế giới 3D thu nhỏ trên trình duyệt với những đoàn tàu, nhà g
 
 ## Tính năng
 
-- **Hai tuyến đường sắt**:
-  - **Tuyến Chính**: tuyến điện khí hóa có lưới điện trên cao, hình dạng tự do (không phải vòng tròn). Có 2 ga lớn (Trung Tâm, Tây Sơn) với nhiều đường đỗ để nhiều đoàn tàu cùng vào ga, và 3 ga tránh (Hoa Sen, Đồi Thông, Mây Trắng) có thêm đường nhánh để tàu tránh và vượt nhau.
-  - **Tuyến Núi**: đường đơn xuyên qua dãy núi, có ga tránh Đèo Gió ở giữa và ga cuối Thung Lũng Mây trong một thung lũng sau núi. Tàu đảo đầu ở hai ga cuối.
-- **6 đoàn tàu, 5 loại đầu máy**:
-  - Tàu khách nhanh kéo bằng đầu máy điện
-  - Tàu cao tốc có hai đầu máy
-  - Tàu hàng kéo bằng đầu máy diesel (toa container, toa xi téc, toa kín)
-  - Tàu hơi nước du lịch có toa than và toa khách cổ, nhả khói
-  - Hai tàu tự hành diesel (DMU) chạy trên tuyến núi
-- **Điều độ chạy tàu**:
+- **Mạng đường sắt liên thông**: các tuyến nối với nhau bằng ghi. Tới mỗi ghi, tàu chọn ngẫu nhiên hướng đi nên mỗi vòng có thể đi một lộ trình và vào một ga khác.
+  - **Tuyến Chính**: vòng điện khí hóa có lưới điện trên cao. Có 2 ga lớn (Trung Tâm, Tây Sơn) với nhiều đường đỗ, và 3 ga tránh (Hoa Sen, Đồi Thông, Mây Trắng) có đường tránh để tàu nhường và vượt nhau.
+  - **Tuyến Ngang**: đường tắt một chiều cắt qua giữa vòng, có **Ga Bờ Hồ**. Tàu đi tắt sẽ bỏ qua Hoa Sen và Tây Sơn.
+  - **Tuyến Núi**: đường đơn lên núi, nối với tuyến chính bằng **tam giác quay đầu** phía bắc ga Trung Tâm. Có ga tránh Đèo Gió và ga cuối Thung Lũng Mây. Tàu lên núi bằng một nhánh, quay đầu ở ga cuối rồi xuống núi, nhập lại tuyến chính bằng nhánh kia. Chỉ tàu diesel và tàu hơi nước lên núi (không có lưới điện).
+  - **Metro số 1 trên cao**: đường đôi trên cầu cạn vòng quanh trung tâm, vượt qua tuyến chính và tuyến núi. Có 4 ga trên cao với mái che, vách kính và tháp thang bộ.
+  - **Đường sắt siêu tốc**: cầu cạn đường đôi băng ngang thung lũng phía nam, hai đầu chui vào hầm xuyên núi.
+- **12 đoàn tàu**:
+  - Tàu khách nhanh SE1, SE3 kéo bằng đầu máy điện; tàu cao tốc Sao Băng có hai đầu máy
+  - Tàu hàng H12 (một đầu máy diesel) và H14 (hai đầu máy): toa container, toa xi téc, toa kín
+  - Tàu hơi nước du lịch Di Sản có toa than và toa khách cổ, nhả khói
+  - Hai tàu tự hành diesel (DMU) và tàu điện ngoại ô EMU dừng mọi ga
+  - 2 đoàn metro, mỗi chiều 1 đoàn
+  - **Tia Chớp 400**: tàu siêu tốc luôn chạy 400 km/h, cứ vài chục giây lại lao ngang bản đồ
+- **Điều độ chạy tàu** (mạng được chia thành các đoạn ray và ghi):
+  - Mỗi đoạn ray và mỗi ghi chỉ cho một tàu chiếm. Tàu phải giữ được đoạn phía trước mới được chạy vào. Ở ghi, khoảng an toàn được đo theo hình học thực tế của chỗ hai đường ray chạy sát nhau.
   - Tàu chậm vào đường tránh nhường tàu nhanh vượt.
-  - Trên tuyến đơn, tàu chiếm khu gian và chờ tàu ngược chiều.
-  - Tàu giữ khoảng cách với tàu phía trước, giảm tốc khi qua ghi.
+  - Vùng núi giới hạn tối đa 2 tàu cùng lúc nên tàu lên và xuống luôn tránh được nhau ở Đèo Gió, không bao giờ kẹt.
 - **Đường hầm**: tàu chui vào núi, biến mất và ló ra ở phía bên kia. Có **cầu thép** qua sông.
-- **Giao thông đường bộ**:
-  - Trên đường có ô tô, taxi xanh ngọc, xe buýt, xe tải và xe điện du lịch.
-  - Có 5 đường ngang. Khi tàu đến gần thì đèn đỏ nhấp nháy, chuông kêu, gác chắn hạ xuống và xe dừng trước vạch.
+- **Giao thông nhiều tầng**:
+  - Mặt đất: đường bộ và đường sắt. Có 3 đường ngang lát tấm cao su ngang mặt ray: khi tàu đến gần thì đèn đỏ nhấp nháy, chuông kêu, gác chắn hạ xuống và xe dừng trước vạch.
+  - Hai cầu vượt đưa đường vành đai qua trên tuyến chính, có dốc dẫn, tường chắn và trụ cầu.
+  - Metro trên cầu cạn (cao ~10 m) và đường cao tốc trên cao 4 làn (cao ~20 m). Gần ga Trung Tâm có chỗ ba tầng chồng lên nhau.
+  - Xe: sedan, hatchback, SUV, taxi, xe buýt, xe tải, xe điện, xe máy có người lái. Thân xe bo tròn, có hốc bánh xe, mâm và gương. Xe nghiêng theo dốc cầu.
 - **Phố xá kiểu Việt Nam**:
   - Nhà ống có ban công và bồn nước inox, biệt thự mái ngói, nhà cấp 4.
   - Chung cư ở khu trung tâm.
   - Nhà ga kiểu Pháp màu vàng, ga lớn có tháp đồng hồ.
 - **Ngày/đêm**: mặt trời, mặt trăng và sao. Ban đêm cửa sổ nhà và toa tàu sáng đèn, tàu bật đèn pha.
-- **Âm thanh sinh thủ tục**, mô phỏng theo âm thanh thật:
-  - Tiếng ray "cạch cạch" theo từng trục bánh qua mối nối, tiếng bánh rít ở đường cong, tiếng gió.
-  - Tiếng mô-tơ điện, máy diesel, tiếng xình xịch của tàu hơi nước, tiếng vang trong hầm.
+- **Âm thanh ghi âm thật** (Wikimedia Commons, xem [public/sounds/CREDITS.md](public/sounds/CREDITS.md)):
+  - Còi thật cho từng loại tàu: còi hơi AirChime K5LA cho tàu diesel, Makrofon cho tàu điện, còi tàu Nhật cho tàu cao tốc, còi EMU cho metro, còi railcar cho DMU, còi đầu máy hơi nước.
+  - Tiếng bánh xe thu trong toa tàu, tiếng máy diesel, tiếng phì phò của đầu máy hơi nước. Tốc độ phát và âm lượng thay đổi theo tốc độ tàu.
+  - Có Doppler khi tàu chạy qua, âm thanh đến trễ theo khoảng cách, tiếng vọng từ đồi núi, tiếng vang trong hầm.
+  - Mô-tơ điện, tiếng bánh rít ở đường cong và chuông đường ngang vẫn là âm thanh tổng hợp. Nếu trình duyệt không giải mã được file ghi âm, game tự dùng âm thanh tổng hợp thay thế.
+- **UFO**: thỉnh thoảng một đĩa bay xuất hiện trên trời trước mặt bạn, lơ lửng khoảng 2 giây rồi vút đi mất.
 - **Tàu tự kéo còi**:
   - Khi sắp vào hầm, sắp qua đường ngang, khi rời ga, khi sắp vào ga và khi vượt tàu khác.
   - Mỗi loại tàu có tiếng còi hoặc tiếng còi hơi riêng.
@@ -89,10 +98,12 @@ src/
   track.js        – spline đường ray, vùng ga/làn tránh, hàm sweep dựng hình theo tuyến
   world.js        – địa hình, sông hồ, đường ray, cầu, hầm, lưới điện, nhà ga, cây, mây
   rollingstock.js – mô hình đầu máy và toa (có nội thất), gộp mỗi toa thành vài draw call
-  trains.js       – điều độ chạy tàu: chọn làn, nhường đường, khu gian, đảo đầu, khói tàu hơi nước
+  network.js      – mạng đường sắt dạng đồ thị: đoạn ray, ghi, khoảng an toàn ở ghi
+  trains.js       – điều độ chạy tàu: giữ đoạn ray, chọn hướng ngẫu nhiên ở ghi, nhường đường, đảo đầu, khói tàu hơi nước
+  ufo.js          – đĩa bay thỉnh thoảng ghé qua
   roads.js        – đường bộ, đường ngang có gác chắn, xe cộ
   buildings.js    – nhà cửa (mặt tiền vẽ bằng canvas, cửa sổ sáng đèn về đêm), nhà ga kiểu Pháp
-  audio.js        – âm thanh sinh thủ tục bằng WebAudio
+  audio.js        – âm thanh bằng WebAudio: phát bản ghi âm thật, âm thanh tổng hợp làm dự phòng
   env.js, night.js – bầu trời, chu kỳ ngày/đêm
   minimap.js      – bản đồ nhỏ 2D
 ```

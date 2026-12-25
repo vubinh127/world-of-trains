@@ -625,6 +625,7 @@ export function buildTown(W) {
 
   // Street fronts: rows of tube houses in towns, villas and cap-4 houses elsewhere
   for (const road of W.roads) {
+    if (road.base) continue; // nobody lives along an elevated expressway
     const P = road.path;
     for (const side of [-1, 1]) {
       let s = rng() * 8;
@@ -632,6 +633,10 @@ export function buildTown(W) {
       while (s < end) {
         const f = { x: 0, z: 0 };
         const t = { x: 0, z: 0 };
+        if (road.y && road.y(s) > 1.2) {
+          s += 6; // no shop fronts against the walls of a bridge ramp
+          continue;
+        }
         P.sample(s, f);
         const town = near(f.x, f.z, W.towns);
         let w;
