@@ -7,6 +7,7 @@ import { Minimap } from './minimap.js';
 import { UFO } from './ufo.js';
 import { Environment } from './env.js';
 import { TrainAudio, HORN_FOR_EVENT } from './audio.js';
+import { PlayerCar } from './car.js';
 import './style.css';
 
 const $ = (id) => document.getElementById(id);
@@ -17,10 +18,14 @@ const MODE_LABEL = {
   top: 'Nhìn từ trên cao',
   window: 'Ghế cạnh cửa sổ',
   cab: 'Buồng lái',
+  drive: 'Lái xe',
 };
+// driving a car needs a keyboard and a mouse: only on computers
+const DESKTOP = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 const COMMON = '<kbd>W</kbd>/<kbd>S</kbd> giữ để tăng/giảm tốc tàu đang xem · <kbd>T</kbd> dừng/chạy thời gian · <kbd>M</kbd> tắt tiếng · <kbd>H</kbd> ẩn giao diện';
 const HINTS = {
   orbit: '<kbd>Kéo trái</kbd> di chuyển bản đồ · <kbd>Kéo phải</kbd> xoay góc · <kbd>Cuộn</kbd> zoom<br><kbd>Bấm vào tàu</kbd> để theo dõi · <kbd>1-4</kbd> đổi góc nhìn · <kbd>N</kbd> đổi tàu<br>' + COMMON,
+  drive: '<kbd>W</kbd> ga · <kbd>S</kbd> phanh / lùi · <kbd>A</kbd> <kbd>D</kbd> đánh lái · <kbd>Space</kbd> phanh tay<br><kbd>C</kbd> bấm còi · <kbd>V</kbd> camera sau xe / ghế lái · <kbd>Kéo chuột</kbd> xoay camera · <kbd>Cuộn</kbd> zoom · <kbd>Esc</kbd> xuống xe<br><kbd>T</kbd> dừng/chạy thời gian · <kbd>M</kbd> tắt tiếng · <kbd>H</kbd> ẩn giao diện',
   seat: '<kbd>Kéo chuột</kbd> nhìn xung quanh · <kbd>Cuộn</kbd> zoom · <kbd>N</kbd> đổi chỗ khác · <kbd>Esc</kbd> quay lại theo dõi<br>' + COMMON,
 };
 
@@ -47,6 +52,7 @@ function start() {
   const trains = rail.trains;
   const roads = new Roads(scene, world);
   const audio = new TrainAudio();
+  const car = new PlayerCar(scene, world, roads);
   const ufo = new UFO(scene);
   const ufoVol = (p) => Math.min(1, 260 / Math.max(1, p.distanceTo(camera.position)));
   ufo.onAppear = (p) => audio.ufo('arrive', ufoVol(p));
@@ -74,7 +80,9 @@ function start() {
     pitch: 0,
     followPrev: new THREE.Vector3(),
     busy: false,
+    drive: { view: 'chase', camYaw: 0, orbitYaw: 0, orbitPitch: 0, dist: 9, lookYaw: 0, lookPitch: -0.05 },
   };
+  const driveKeys = { f: false, b: false, l: false, r: false, hb: false };
 
   const tmpV = new THREE.Vector3();
   const tmpQ = new THREE.Quaternion();
@@ -86,6 +94,7 @@ function start() {
   }
 
   function useOrbit() {
+    if (car.active) car.exit();
     controls.enabled = true;
     camera.near = 1;
     camera.fov = 55;
@@ -166,6 +175,7 @@ function start() {
   }
 
   function enterSeatCamera(fov) {
+    if (car.active) car.exit();
     controls.enabled = false;
     state.yaw = 0;
     state.pitch = state.mode === 'cab' ? -0.13 : -0.08;
@@ -200,7 +210,65 @@ function start() {
     }, 300);
   }
 
+  /* ---------- Driving a car (free roam, desktop only) ---------- */
+  function enterDrive() {
+    if (!DESKTOP) return;
+    const at = controls.enabled ? controls.target : camera.position;
+    car.spawn(at.x, at.z);
+    state.mode = 'drive';
+    state.seat = null;
+    controls.enabled = false;
+    camera.near = 0.1;
+    camera.fov = 62;
+    camera.updateProjectionMatrix();
+    Object.assign(state.drive, { camYaw: car.yaw, orbitYaw: 0, orbitPitch: 0, lookYaw: 0, lookPitch: -0.05 });
+    updateDriveCamera(1);
+  }
+
+  function exitDrive() {
+    const cp = camera.position.clone();
+    const x = car.x;
+    const y = car.y;
+    const z = car.z;
+    car.exit();
+    state.mode = 'free';
+    useOrbit();
+    controls.target.set(x, y + 1, z);
+    camera.position.copy(cp);
+    if (camera.position.distanceTo(controls.target) < 12) camera.position.add(new THREE.Vector3(0, 10, 0));
+    controls.update();
+    updateToolbar();
+  }
+
+  const angleTo = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
+  function updateDriveCamera(dt) {
+    const D = state.drive;
+    car.group.updateMatrixWorld();
+    if (D.view === 'cockpit') {
+      // the driver's seat (left-hand drive): +x is the car's left side
+      camera.position.copy(tmpV.set(0.36, 1.16, -0.1).applyMatrix4(car.group.matrixWorld));
+      tmpE.set(D.lookPitch, Math.PI + D.lookYaw, 0, 'YXZ');
+      camera.quaternion.copy(car.group.quaternion).multiply(tmpQ.setFromEuler(tmpE));
+      return;
+    }
+    // chase camera: swings round behind the car with a little lag
+    D.camYaw += angleTo(D.camYaw, car.yaw) * Math.min(1, dt * 3.2);
+    if (pointers.size === 0 && Math.abs(car.v) > 2) D.orbitYaw *= Math.exp(-dt * 0.7);
+    const yaw = D.camYaw + D.orbitYaw;
+    const dist = D.dist;
+    const target = tmpV.set(car.x, car.y + 1.3, car.z);
+    camera.position.set(target.x - Math.sin(yaw) * dist, target.y + 1.2 + dist * (0.22 + D.orbitPitch), target.z - Math.cos(yaw) * dist);
+    const gy = Math.max(world.ground(camera.position.x, camera.position.z), car.heightAt(camera.position.x, camera.position.z)) + 1.2;
+    if (camera.position.y < gy) camera.position.y = gy;
+    camera.lookAt(target);
+  }
+
   function setMode(mode) {
+    if (mode === 'drive') {
+      if (state.mode === 'drive') return;
+      transition(enterDrive);
+      return;
+    }
     if (mode === 'follow') transition(() => enterFollow());
     else if (mode === 'top') transition(enterTop);
     else if (mode === 'window') transition(enterWindow);
@@ -226,7 +294,7 @@ function start() {
   canvas.addEventListener('pointerdown', (e) => {
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     downInfo = { x: e.clientX, y: e.clientY, t: performance.now(), button: e.button, mods: e.shiftKey || e.ctrlKey || e.metaKey, count: pointers.size };
-    if (state.seat) canvas.setPointerCapture(e.pointerId);
+    if (state.seat || state.mode === 'drive') canvas.setPointerCapture(e.pointerId);
   });
 
   canvas.addEventListener('pointermove', (e) => {
@@ -236,6 +304,17 @@ function start() {
     const dy = e.clientY - prev.y;
     prev.x = e.clientX;
     prev.y = e.clientY;
+    if (state.mode === 'drive' && pointers.size === 1) {
+      const D = state.drive;
+      if (D.view === 'cockpit') {
+        D.lookYaw = THREE.MathUtils.clamp(D.lookYaw - dx * 0.004, -2.4, 2.4);
+        D.lookPitch = THREE.MathUtils.clamp(D.lookPitch - dy * 0.004, -0.8, 0.6);
+      } else {
+        D.orbitYaw -= dx * 0.006;
+        D.orbitPitch = THREE.MathUtils.clamp(D.orbitPitch + dy * 0.003, -0.15, 1.2);
+      }
+      return;
+    }
     if (state.seat && pointers.size === 1) {
       const k = (camera.fov / 60) * 0.0045;
       state.yaw = THREE.MathUtils.clamp(state.yaw - dx * k, -2.2, 2.2);
@@ -256,7 +335,7 @@ function start() {
     if (!downInfo) return;
     const moved = Math.hypot(e.clientX - downInfo.x, e.clientY - downInfo.y);
     const quick = performance.now() - downInfo.t < 450;
-    if (e.type === 'pointerup' && moved < 6 && quick && downInfo.button === 0 && downInfo.count === 1 && !state.seat) {
+    if (e.type === 'pointerup' && moved < 6 && quick && downInfo.button === 0 && downInfo.count === 1 && !state.seat && state.mode !== 'drive') {
       ndc.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
       raycaster.setFromCamera(ndc, camera);
       const hits = raycaster.intersectObjects(trains.map((t) => t.group), true);
@@ -284,6 +363,14 @@ function start() {
   canvas.addEventListener(
     'wheel',
     (e) => {
+      if (state.mode === 'drive') {
+        e.preventDefault();
+        if (state.drive.view === 'cockpit') {
+          camera.fov = THREE.MathUtils.clamp(camera.fov + e.deltaY * 0.03, 35, 90);
+          camera.updateProjectionMatrix();
+        } else state.drive.dist = THREE.MathUtils.clamp(state.drive.dist * (1 + e.deltaY * 0.001), 5, 40);
+        return;
+      }
       if (!state.seat) return;
       e.preventDefault();
       camera.fov = THREE.MathUtils.clamp(camera.fov + e.deltaY * 0.03, 25, 90);
@@ -311,7 +398,10 @@ function start() {
   };
   holdButton($('spd-up'), 'btnUp');
   holdButton($('spd-down'), 'btnDown');
-  window.addEventListener('blur', () => Object.keys(held).forEach((k) => (held[k] = false)));
+  window.addEventListener('blur', () => {
+    Object.keys(held).forEach((k) => (held[k] = false));
+    Object.keys(driveKeys).forEach((k) => (driveKeys[k] = false));
+  });
 
   /* ---------- Sound ---------- */
   const proximity = (d) => 1 / (1 + (d / 60) ** 2);
@@ -392,6 +482,25 @@ function start() {
   window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT') return;
     const k = keyName(e);
+    if (state.mode === 'drive') {
+      const map = { w: 'f', arrowup: 'f', s: 'b', arrowdown: 'b', a: 'l', arrowleft: 'l', d: 'r', arrowright: 'r', ' ': 'hb' };
+      if (map[k]) {
+        driveKeys[map[k]] = true;
+        e.preventDefault();
+        return;
+      }
+      if (e.repeat) return;
+      if (k === 'c') return audio.carHorn();
+      if (k === 'v') {
+        state.drive.view = state.drive.view === 'chase' ? 'cockpit' : 'chase';
+        state.drive.lookYaw = 0;
+        state.drive.lookPitch = -0.05;
+        camera.fov = 62;
+        camera.updateProjectionMatrix();
+        return;
+      }
+      if (k === 'escape') return exitDrive();
+    }
     if (k === 'w' || k === 'arrowup') {
       held.up = true;
       e.preventDefault();
@@ -404,6 +513,7 @@ function start() {
     else if (k === '2') setMode('top');
     else if (k === '3') setMode('window');
     else if (k === '4') setMode('cab');
+    else if (k === '5' && DESKTOP) setMode('drive');
     else if (k === 'n') next();
     else if (k === 'c') honk(null, 'long');
     else if (k === 'm') setSound(!audio.enabled);
@@ -413,6 +523,8 @@ function start() {
   });
   window.addEventListener('keyup', (e) => {
     const k = keyName(e);
+    const dmap = { w: 'f', arrowup: 'f', s: 'b', arrowdown: 'b', a: 'l', arrowleft: 'l', d: 'r', arrowright: 'r', ' ': 'hb' };
+    if (dmap[k]) driveKeys[dmap[k]] = false;
     if (k === 'w' || k === 'arrowup') held.up = false;
     else if (k === 's' || k === 'arrowdown') held.down = false;
   });
@@ -429,16 +541,26 @@ function start() {
   function updateToolbar() {
     document.querySelectorAll('#toolbar button[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.mode));
     $('hud-mode').textContent = MODE_LABEL[state.mode];
-    $('hint').innerHTML = state.seat ? HINTS.seat : HINTS.orbit;
+    $('hint').innerHTML = state.mode === 'drive' ? HINTS.drive : state.seat ? HINTS.seat : HINTS.orbit;
     document.querySelector('#toolbar [data-action="next"] .lb').textContent = state.seat ? 'Đổi chỗ' : 'Đổi tàu';
     updateHud();
   }
 
-  const focused = () => (state.mode === 'top' || state.mode === 'free' ? null : state.train);
+  const focused = () => (state.mode === 'top' || state.mode === 'free' || state.mode === 'drive' ? null : state.train);
 
   function updateHud() {
     const t = focused();
     const info = $('info');
+    if (state.mode === 'drive') {
+      $('hud-train').textContent = '🚗 Xe của bạn';
+      $('hud-detail').textContent = car.road ? `Đang đi trên ${car.road.name}` : 'Đang đi ngoài đường';
+      info.querySelector('.speed').style.display = '';
+      $('throttle').style.display = 'none';
+      $('hud-speed').textContent = Math.round(Math.abs(car.v) * 3.6);
+      const g = car.rpm().gear;
+      $('hud-status').textContent = car.message || (car.v < -0.3 ? '⚙️ Số lùi' : Math.abs(car.v) < 0.3 ? '⚙️ Số 0 · bấm W để chạy' : `⚙️ Số ${g}`);
+      return;
+    }
     if (!t) {
       $('hud-train').textContent = state.mode === 'top' ? 'Toàn cảnh thế giới' : 'Đang khám phá';
       $('hud-detail').textContent = `${trains.length} đoàn tàu · ${new Set(world.lines.map((l) => l.name.split(' ·')[0])).size} tuyến · ${world.stations.filter((s) => !s.shared && !s.twin).length} nhà ga · ${roads.vehicles.length} xe trên đường`;
@@ -517,7 +639,11 @@ function start() {
       transition(() => enterCab(t));
     }
 
-    if (state.seat) updateSeatCamera();
+    if (state.mode === 'drive') {
+      const input = { throttle: (driveKeys.f ? 1 : 0) - (driveKeys.b ? 1 : 0), steer: (driveKeys.l ? 1 : 0) - (driveKeys.r ? 1 : 0), handbrake: driveKeys.hb };
+      if (car.update(dt, input, trains)) updateHud();
+      updateDriveCamera(dt);
+    } else if (state.seat) updateSeatCamera();
     else {
       if (state.mode === 'follow') {
         followPoint(state.train, tmpV);
@@ -531,8 +657,9 @@ function start() {
       if (camera.position.y < gy) camera.position.y = gy;
     }
 
-    const focus = state.seat ? camera.position : controls.target;
-    const dist = state.seat ? 0 : camera.position.distanceTo(controls.target);
+    const driving = state.mode === 'drive';
+    const focus = state.seat ? camera.position : driving ? car.group.position : controls.target;
+    const dist = state.seat ? 0 : camera.position.distanceTo(focus);
     env.update(dt, camera.position, focus, THREE.MathUtils.clamp(dist * 0.9, 140, 1300));
     world.clouds.rotation.y += dt * 0.0025;
     ufo.update(dt, camera, world.ground);
@@ -550,6 +677,12 @@ function start() {
     loco.updateMatrixWorld();
     headlight.position.copy(tmpV.set(0, 2.4, lt.cars[0].L / 2 + 0.6).applyMatrix4(loco.matrixWorld));
     headlight.target.position.copy(tmpV.set(0, 0, 70).applyMatrix4(loco.matrixWorld));
+    if (driving) {
+      // at night the spotlight becomes the car's headlights
+      headlight.intensity = env.night * 500;
+      headlight.position.copy(tmpV.set(0, 0.8, car.halfL + 0.2).applyMatrix4(car.group.matrixWorld));
+      headlight.target.position.copy(tmpV.set(0, 0, 40).applyMatrix4(car.group.matrixWorld));
+    }
 
     /* ---------- Sound ---------- */
     const accelOf = (t) => {
@@ -600,6 +733,8 @@ function start() {
       const valley = listen.line.pass || listen.line.region ? 1 : 0;
       audio.update(dt, { speed: listen.speed, accel: accelOf(listen), load: listen.load, type: listen.horn, curve, vol, muffle, tunnel, engine, bell, inside, traffic, valley });
       audio.trainJoints(listen, carGain);
+      const rpm = car.rpm();
+      audio.car(driving, rpm.f, car.throttle, state.drive.view === 'cockpit');
     }
     for (const t of trains) prevV.set(t, t.v);
 
@@ -621,7 +756,7 @@ function start() {
     }
 
     renderer.render(scene, camera);
-    minimap.draw(camera, focused());
+    minimap.draw(camera, focused(), driving ? car : null);
 
     hudTimer += dt;
     if (hudTimer > 0.25) {
@@ -634,7 +769,7 @@ function start() {
 
   enterFollow(trains[0]);
   updateClock();
-  if (params.has('debug')) window.__wot = { world, rail, trains, roads, ufo, camera, controls, env, state, audio, enterFree, enterFollow, enterCab, enterWindow, enterTop, updateToolbar, held };
+  if (params.has('debug')) window.__wot = { world, rail, trains, roads, ufo, camera, controls, env, state, audio, car, driveKeys, enterDrive, exitDrive, enterFree, enterFollow, enterCab, enterWindow, enterTop, updateToolbar, held };
   updateToolbar();
   requestAnimationFrame(frame);
   $('loading').classList.add('done');

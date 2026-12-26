@@ -226,6 +226,10 @@ body.hide-ui .ui { opacity: 0; pointer-events: none; }
 @keyframes load { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
 
 #ui-toggle { display: none; }
+/* driving a car needs a keyboard and a mouse: computers only */
+@media (hover: none), (pointer: coarse) {
+  .desktop-only { display: none !important; }
+}
 
 /* ---------- Phones (portrait or landscape) and small windows ---------- */
 @media (max-width: 700px), (max-height: 500px) {

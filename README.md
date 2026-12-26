@@ -54,12 +54,13 @@ Thế giới 3D thu nhỏ trên trình duyệt với những đoàn tàu, nhà g
 - **Nhìn từ trên cao**: toàn cảnh cả bản đồ.
 - **Ghế cạnh cửa sổ**: ngồi ngẫu nhiên vào một ghế cạnh cửa sổ của một toa khách bất kỳ. Chỉ chọn ghế nằm ngay giữa ô cửa sổ, mắt ngả vào phía trong một chút, nên thấy cả khung cửa, ghế phía trước và một phần toa, không bị trụ giữa hai cửa sổ che mất.
 - **Buồng lái**: ngồi ghế lái (bên phải) của một đoàn tàu ngẫu nhiên, nhìn hơi chúc xuống để thấy bàn điều khiển, màn hình, tay ga và tay hãm. Đầu máy diesel có ghế cao để nhìn qua mui máy. Khi tàu đảo đầu, người lái tự chuyển sang buồng lái phía bên kia.
+- **Lái xe** (chỉ trên máy tính): bạn nhận một chiếc xe con màu đỏ, đặt ở làn phải của con đường gần chỗ đang xem nhất, rồi tự lái đi dạo trong phố. Xe chạy theo mặt đất và mặt đường (lên cầu vượt, qua đường ngang), có thể ra khỏi đường. Nhà cửa, trụ cầu cạn, cây, sông hồ, dốc quá đứng và gác chắn đường ngang đang hạ sẽ chặn xe lại. Xe tự lái trên đường biết phanh lại khi xe bạn đỗ chắn phía trước. Nếu để tàu đâm vào, xe được đưa về con đường gần nhất vừa đi. Có đồng hồ tốc độ, số, mũi tên đỏ trên bản đồ nhỏ, đèn pha ban đêm và tiếng máy xe ghi âm thật (Lada 1500), cao độ tiếng máy đổi theo số. Hai góc nhìn: sau xe và ghế lái. Trên điện thoại và máy tính bảng, nút này được ẩn.
 - **Bản đồ nhỏ**: bấm vào để bay tới chỗ đó. **Bấm vào một đoàn tàu** trong cảnh 3D để theo dõi nó.
 - **Trên điện thoại** (dọc hoặc ngang): giao diện gọn lại, bảng thông tin không che bản đồ nhỏ. Đồng hồ thu thành một nút nhỏ, chạm vào để mở thanh chỉnh giờ. Nút tăng/giảm tốc to hơn cho dễ bấm, và nút 👁 ẩn/hiện giao diện thay cho phím `H`. Khi cầm ngang, thanh công cụ chỉ hiện biểu tượng.
 
 | Phím | Chức năng |
 | --- | --- |
-| `1` `2` `3` `4` | Theo dõi / Trên cao / Ghế cửa sổ / Buồng lái |
+| `1` `2` `3` `4` `5` | Theo dõi / Trên cao / Ghế cửa sổ / Buồng lái / Lái xe (chỉ trên máy tính) |
 | `W` `S` / `↑` `↓` (giữ) | Tăng / giảm tốc tàu đang xem |
 | `N` | Đổi tàu / đổi chỗ ngồi |
 | `C` | Tự kéo còi (không bắt buộc, tàu tự kéo còi) |
@@ -67,6 +68,19 @@ Thế giới 3D thu nhỏ trên trình duyệt với những đoàn tàu, nhà g
 | `M` | Bật / tắt âm thanh |
 | `Esc` | Quay lại theo dõi |
 | `H` | Ẩn/hiện giao diện |
+
+Khi lái xe:
+
+| Phím | Chức năng |
+| --- | --- |
+| `W` / `↑` | Ga |
+| `S` / `↓` | Phanh, đứng yên thì lùi |
+| `A` `D` / `←` `→` | Đánh lái |
+| `Space` | Phanh tay |
+| `C` | Bấm còi |
+| `V` | Đổi camera sau xe / ghế lái |
+| Kéo chuột, cuộn | Xoay camera, zoom |
+| `Esc` | Xuống xe (về chế độ tự do khám phá) |
 
 Tham số URL: `?t=20` đặt giờ (và dừng thời gian), `?debug` mở `window.__wot` để gỡ lỗi.
 
@@ -108,6 +122,7 @@ src/
   trains.js       – điều độ chạy tàu: giữ đoạn ray, chọn hướng ngẫu nhiên ở ghi, nhường đường, đảo đầu, khói tàu hơi nước
   ufo.js          – đĩa bay thỉnh thoảng ghé qua
   roads.js        – đường bộ, đường ngang có gác chắn, xe cộ
+  car.js          – xe con người chơi tự lái: vật lý đơn giản, va chạm, bị tàu đâm thì đưa về đường
   buildings.js    – nhà cửa (mặt tiền vẽ bằng canvas, cửa sổ sáng đèn về đêm), nhà ga kiểu Pháp
   audio.js        – âm thanh bằng WebAudio: phát bản ghi âm thật, âm thanh tổng hợp làm dự phòng
   env.js, night.js – bầu trời, chu kỳ ngày/đêm

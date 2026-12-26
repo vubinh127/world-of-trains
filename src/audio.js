@@ -36,6 +36,9 @@ const SAMPLES = {
   inEmu: { file: 'interior-emu.mp3', period: 12, bus: 'direct' },
   inCoach: { file: 'interior-coach.mp3', period: 22, bus: 'direct' },
   doors: { file: 'doors.mp3', shot: true },
+  // the visitor's own car (free roam): idle of a Lada 1500, pitched up with the engine speed
+  carIdle: { file: 'car-idle.mp3', period: 5, bus: 'car' },
+  carHorn: { file: 'car-horn.mp3', shot: true },
 };
 const PAD = 0.25;
 // interior recording per train type, and the speed (m/s) it was recorded at
@@ -327,6 +330,8 @@ export class TrainAudio {
     // outdoor ambience (traffic) has its own muffling: through the car body it's dull and quiet
     this.ambF = this.filter('lowpass', 12000, 0.5);
     this.ambF.connect(this.master);
+    this.carF = this.filter('lowpass', 2500, 0.7);
+    this.carF.connect(this.master);
     for (const [key, spec] of Object.entries(SAMPLES)) {
       const o = typeof spec === 'string' ? { file: spec } : spec;
       fetch(`${base}sounds/${o.file}`)
@@ -340,6 +345,24 @@ export class TrainAudio {
         })
         .catch((e) => console.warn('sound not available, using the synthesized one:', o.file, e.message));
     }
+  }
+
+  /**
+   * The visitor's car: engine speed `f` (0..1 within the gear), throttle 0..1, `cockpit` when the
+   * camera is in the driver's seat. Off: silent.
+   */
+  car(on, f = 0, throttle = 0, cockpit = false) {
+    const L = this.ready && this.loops && this.loops.carIdle;
+    if (!L) return;
+    const t = this.ctx.currentTime;
+    const vol = on ? (cockpit ? 0.42 : 0.3) * (0.55 + 0.45 * throttle + 0.25 * f) : 0;
+    L.g.gain.setTargetAtTime(vol, t, 0.12);
+    L.src.playbackRate.setTargetAtTime(on ? 1 + 1.35 * f + 0.12 * throttle : 1, t, 0.08);
+    this.carF.frequency.setTargetAtTime((cockpit ? 1400 : 2200) + 4200 * throttle, t, 0.1);
+  }
+
+  carHorn(vol = 0.9) {
+    this.shot('carHorn', vol);
   }
 
   /** A recorded one-shot (doors), straight to the output. */
@@ -406,7 +429,7 @@ export class TrainAudio {
       offset = PAD + Math.random() * o.period;
     }
     const g = this.gain(0);
-    const dest = o.bus === 'direct' ? this.master : o.bus === 'ambient' ? this.ambF : this.tone;
+    const dest = o.bus === 'direct' ? this.master : o.bus === 'ambient' ? this.ambF : o.bus === 'car' ? this.carF : this.tone;
     src.connect(g).connect(dest);
     src.start(0, offset);
     this.loops[key] = { src, g };

@@ -177,6 +177,8 @@ export function buildWorld(scene) {
   for (const l of lines) for (const z of l.zones) z.foul = z.ramp * FOUL;
 
   const river = new TrackPath('Sông', RIVER_PTS, false);
+  // round things a car can't drive through: viaduct piers and tree trunks ({ x, z, r })
+  const obstacles = [];
   const TOWNS = [
     { name: 'Trung Tâm', x: 640, z: 20, r: 250, fill: 60, apartments: 7, yaw: 0.18 },
     { name: 'Tây Sơn', x: -470, z: 420, r: 190, fill: 45, apartments: 0, yaw: -0.4 },
@@ -669,6 +671,7 @@ export function buildWorld(scene) {
       const M = trackMatrix(C, s);
       const k = widen(s);
       pierGeos.push(new THREE.CylinderGeometry(0.95, 1.1, top - 0.9 - g, 20).translate(0, (g + top - 0.9) / 2, 0).applyMatrix4(M));
+      obstacles.push({ x: p.x, z: p.z, r: 1.15 });
       // hammerhead cap, tapered
       const cap = new THREE.CylinderGeometry(1, 1, 1, 4, 1).rotateY(Math.PI / 4);
       const capW = 6 + 9 * k;
@@ -1301,6 +1304,7 @@ export function buildWorld(scene) {
     scene.add(mesh);
     return mesh;
   };
+  for (const it of [...pines, ...rounds, ...palms]) obstacles.push({ x: it.x, z: it.z, r: 0.3 * it.s + 0.15 });
   const tc2 = new THREE.Color();
   placeInstanced(pineTrunk, trunkMat, pines);
   placeInstanced(pineCrown, crownMat, pines, () => tc2.setHSL(0.33 + rng() * 0.05, 0.45 + rng() * 0.15, 0.2 + rng() * 0.08));
@@ -1367,5 +1371,7 @@ export function buildWorld(scene) {
     houseCount,
     passBridges,
     height0,
+    occ,
+    obstacles,
   };
 }

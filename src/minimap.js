@@ -130,7 +130,7 @@ export class Minimap {
     }
   }
 
-  draw(camera, focusTrain) {
+  draw(camera, focusTrain, car = null) {
     const ctx = this.ctx;
     const S = this.size;
     ctx.clearRect(0, 0, S, S);
@@ -182,6 +182,24 @@ export class Minimap {
     ctx.arc(cx, cz, S / 70, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
+    if (car) {
+      // the visitor's car: a red arrow pointing where it is heading
+      const x = this.toPx(car.x);
+      const z = this.toPx(car.z);
+      const fx = Math.sin(car.yaw);
+      const fz = Math.cos(car.yaw);
+      const k = S / 26;
+      ctx.fillStyle = '#ff4d3d';
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = Math.max(1, S / 150);
+      ctx.beginPath();
+      ctx.moveTo(x + fx * k, z + fz * k);
+      ctx.lineTo(x - fx * k * 0.7 + fz * k * 0.6, z - fz * k * 0.7 - fx * k * 0.6);
+      ctx.lineTo(x - fx * k * 0.7 - fz * k * 0.6, z - fz * k * 0.7 + fx * k * 0.6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
   }
 }

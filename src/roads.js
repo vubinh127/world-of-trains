@@ -300,6 +300,23 @@ const vehMats = {
 };
 export const vehicleMaterials = vehMats;
 
+/** One vehicle as a standalone object (the car the visitor drives). Local +z forward, wheels on y = 0. */
+export function makeVehicle(type, color) {
+  const def = TYPES[type].build();
+  const group = new THREE.Group();
+  const col = new THREE.Color(color);
+  for (const [g, geo] of Object.entries(def.parts.build({}))) {
+    const im = new THREE.InstancedMesh(geo, vehMats[g], 1);
+    im.setMatrixAt(0, new THREE.Matrix4());
+    if (g === 'body') im.setColorAt(0, col);
+    im.castShadow = g === 'body' || g === 'paint';
+    im.receiveShadow = g !== 'lamp';
+    im.frustumCulled = false;
+    group.add(im);
+  }
+  return { group, L: def.L };
+}
+
 /* ------------------------------------------------------------------ */
 export class Roads {
   constructor(scene, world) {
@@ -308,6 +325,7 @@ export class Roads {
     const rng = mulberry32(777);
     this.rng = mulberry32(4242);
     world.roads.forEach((r, i) => (r.uid = i));
+    this.player = null; // { x, z } of the visitor's car while driving
     const texs = {};
     const concrete = new THREE.MeshStandardMaterial({ color: 0xb3aea4, roughness: 0.9, side: THREE.DoubleSide });
     const structGeos = [];
@@ -656,11 +674,14 @@ export class Roads {
         // single oval column with a tapered hammerhead
         const h = top - 1.4 - g;
         pierGeos.push(new THREE.CylinderGeometry(1, 1.1, h, 24).scale(1.7, 1, 1).translate(0, g + h / 2, 0).applyMatrix4(M));
+        if (W.obstacles) W.obstacles.push({ x: p.x, z: p.z, r: 1.6 });
         pierGeos.push(new THREE.CylinderGeometry(1, 1, 1, 4, 1).rotateY(Math.PI / 4).scale((2 * hw + 0.6) / Math.SQRT2, 0.8, 2.2 / Math.SQRT2).translate(0, top - 0.4, 0).applyMatrix4(M));
         pierGeos.push(new THREE.CylinderGeometry(hw, 1.7, 1.0, 4, 1).rotateY(Math.PI / 4).scale(1, 1, 0.3).translate(0, top - 1.3, 0).applyMatrix4(M));
       } else {
         const h = top - 0.3 - g;
         pierGeos.push(new THREE.CylinderGeometry(1, 1, h, 24).scale(hw - 0.6, 1, 0.55).translate(0, g + h / 2, 0).applyMatrix4(M));
+        // a wall-like pier across the road: a row of circles along its length
+        if (W.obstacles) for (const a of [-1, -0.5, 0, 0.5, 1]) W.obstacles.push({ x: p.x + Math.cos(yaw) * a * (hw - 1.1), z: p.z - Math.sin(yaw) * a * (hw - 1.1), r: 0.75 });
         pierGeos.push(new THREE.BoxGeometry(2 * hw + 0.4, 0.5, 1.6).translate(0, top - 0.25, 0).applyMatrix4(M));
       }
     }
@@ -838,6 +859,18 @@ export class Roads {
           const lead = list[(i + 1) % list.length];
           if (lead !== v) gap = mod(dir * (lead.s - v.s), L) - lead.L;
         } else if (i + 1 < list.length) gap = dir * (list[i + 1].s - v.s) - list[i + 1].L;
+        // the visitor's car ahead in this lane: keep a distance as from any other vehicle
+        const P = this.player;
+        if (P && !road.base) {
+          const lp = this.lanePoint(road, v.s, dir, v.lane, v.edge);
+          const rx = P.x - lp.x;
+          const rz = P.z - lp.z;
+          if (rx * rx + rz * rz < 3600) {
+            const fwd = rx * lp.tx + rz * lp.tz;
+            const lat = Math.abs(rx * lp.tz - rz * lp.tx);
+            if (fwd > -1.5 && fwd < 60 && lat < 2.6) gap = Math.min(gap, fwd - 2.3);
+          }
+        }
         let vt = Math.min(v.vmax, Math.sqrt(2 * 2.5 * Math.max(0, gap - 3.5)));
         // the end of a street: slow down to turn into the next road (or turn round)
         if (!closed) vt = Math.min(vt, 4 + Math.sqrt(2 * 2.5 * Math.max(0, (dir > 0 ? L - v.s : v.s) - 2)));
