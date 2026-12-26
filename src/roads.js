@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Parts } from './rollingstock.js';
-import { sweep, smooth, mulberry32, PathField, toNonIndexed } from './track.js';
+import { sweep, smooth, mulberry32, PathField, toNonIndexed, intersectPaths } from './track.js';
 
 const LANE_W = 3.6;
 
@@ -47,6 +47,44 @@ function roadTexture(lanes = 1) {
   t.wrapT = THREE.RepeatWrapping;
   t.anisotropy = 8;
   return t;
+}
+
+/** Plain asphalt without markings, tiled in world space (junction boxes). */
+function asphaltTexture(lanes) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = lanes > 1 ? '#3d3f43' : '#45474b';
+  g.fillRect(0, 0, 256, 256);
+  const rng = mulberry32(11 + lanes);
+  for (let i = 0; i < 2600; i++) {
+    const v = 50 + rng() * 40;
+    g.fillStyle = `rgba(${v},${v},${v + 4},0.35)`;
+    g.fillRect(rng() * 256, rng() * 256, 2, 2);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+
+/** Convex hull of 2D points [x, z] (monotone chain). */
+function hull(pts) {
+  const P = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [];
+  for (const p of P) {
+    while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop();
+    lo.push(p);
+  }
+  const up = [];
+  for (let i = P.length - 1; i >= 0; i--) {
+    const p = P[i];
+    while (up.length >= 2 && cross(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop();
+    up.push(p);
+  }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,39 +280,6 @@ function buildBuggy() {
   return { L: 4.2, parts: P };
 }
 
-/** Scooter with its rider (the most common vehicle on a Vietnamese street). */
-function buildMoto(shirt, helmet, trousers) {
-  const P = new Parts();
-  for (const z of [-0.62, 0.66]) {
-    P.cyl(0x1b1b1d, 0.27, 0.27, 0.1, 18, 'x', 0, 0.27, z);
-    P.cyl(0xb4b9bf, 0.15, 0.15, 0.11, 12, 'x', 0, 0.27, z);
-  }
-  // body: floorboard, rear cowl, front shield, steering column
-  P.rbox('white', 0.34, 0.12, 0.6, 0, 0.4, 0.05, 0.05, 'body');
-  P.add(new THREE.SphereGeometry(0.3, 14, 10).scale(0.62, 0.85, 1.55).translate(0, 0.62, -0.38), 'white', 'body');
-  P.add(new THREE.BoxGeometry(0.4, 0.75, 0.12).rotateX(-0.25).translate(0, 0.8, 0.5), 'white', 'body');
-  P.rbox('white', 0.2, 0.18, 0.5, 0, 0.42, 0.62, 0.06, 'body');
-  P.rbox(0x1b1b1d, 0.3, 0.1, 0.62, 0, 0.88, -0.28, 0.05);
-  P.cyl(0x2b2b2b, 0.03, 0.03, 0.62, 8, 'x', 0, 1.13, 0.48);
-  P.rbox('white', 0.3, 0.14, 0.14, 0, 1.12, 0.5, 0.05, 'body');
-  P.rbox(0xfff6d8, 0.13, 0.08, 0.04, 0, 1.12, 0.58, 0.02, 'lamp');
-  P.rbox(0xff2a1a, 0.12, 0.06, 0.04, 0, 0.74, -0.73, 0.02, 'lamp');
-  for (const s of [-1, 1]) P.beam(0x2b2b2b, [s * 0.18, 1.14, 0.5], [s * 0.21, 1.32, 0.42], 0.02);
-  // rider
-  for (const s of [-1, 1]) {
-    P.beam(trousers, [s * 0.13, 0.98, -0.3], [s * 0.15, 0.95, 0.08], 0.14);
-    P.beam(trousers, [s * 0.15, 0.95, 0.08], [s * 0.14, 0.5, 0.18], 0.11);
-    P.rbox(0x2a2a2a, 0.1, 0.07, 0.22, s * 0.14, 0.48, 0.24, 0.03);
-    P.beam(shirt, [s * 0.2, 1.48, -0.18], [s * 0.22, 1.24, 0.14], 0.085);
-    P.beam(shirt, [s * 0.22, 1.24, 0.14], [s * 0.26, 1.15, 0.42], 0.075);
-  }
-  P.add(new THREE.CapsuleGeometry(0.17, 0.32, 4, 10).scale(1.1, 1, 0.75).rotateX(0.3).translate(0, 1.3, -0.2), shirt);
-  P.sphere(0xd7a57e, 0.1, 0, 1.6, -0.12, { seg: 12 });
-  P.sphere(helmet, 0.135, 0, 1.68, -0.15, { sx: 1, sy: 0.9, sz: 1.1, seg: 14 });
-  P.box(0x1a1a1a, 0.18, 0.05, 0.02, 0, 1.64, -0.01);
-  return { L: 1.9, parts: P };
-}
-
 const TYPES = {
   car: { build: () => buildCar('sedan'), vmax: [12, 16], colors: [0xf4f4f4, 0x1b1d22, 0xb8bcc2, 0x9e1b1b, 0x1f4f8f, 0x6a6f75, 0xe9e3d6] },
   hatch: { build: () => buildCar('hatch'), vmax: [11, 15], colors: [0xd23c2c, 0xf4f4f4, 0x3a7bd5, 0xf2c14e, 0x7d8a96] },
@@ -283,10 +288,8 @@ const TYPES = {
   bus: { build: buildBus, vmax: [10, 12], colors: [0x1f8a4c, 0xf2b705, 0xe8e8e8, 0x2c6fbf] },
   truck: { build: buildTruck, vmax: [9, 12], colors: [0x2c6fbf, 0xd9d9d9, 0xc0392b, 0x2e8b57] },
   buggy: { build: buildBuggy, vmax: [6, 8], colors: [0xf4f4f4, 0x2e9b5b] },
-  moto: { build: () => buildMoto(0xf2f2f2, 0xc0392b, 0x2b3a55), vmax: [9, 12], colors: [0xc0392b, 0x1b1d22, 0xf4f4f4, 0x2c6fbf, 0x8e8e8e], edge: 0.9 },
-  moto2: { build: () => buildMoto(0x3b6fb6, 0xf2c14e, 0x3a3a3a), vmax: [9, 12], colors: [0xe9e3d6, 0x9e1b1b, 0x1f4f8f, 0x2e8b57], edge: 0.9 },
 };
-const MIX_STREET = [['car', 0.2], ['hatch', 0.1], ['suv', 0.08], ['taxi', 0.12], ['bus', 0.07], ['truck', 0.07], ['buggy', 0.06], ['moto', 0.15], ['moto2', 0.15]];
+const MIX_STREET = [['car', 0.28], ['hatch', 0.15], ['suv', 0.12], ['taxi', 0.18], ['bus', 0.09], ['truck', 0.09], ['buggy', 0.09]];
 const MIX_EXPRESS = [['car', 0.3], ['hatch', 0.08], ['suv', 0.16], ['taxi', 0.1], ['bus', 0.12], ['truck', 0.24]];
 
 const vehMats = {
@@ -303,6 +306,8 @@ export class Roads {
     this.world = world;
     this.time = 0;
     const rng = mulberry32(777);
+    this.rng = mulberry32(4242);
+    world.roads.forEach((r, i) => (r.uid = i));
     const texs = {};
     const concrete = new THREE.MeshStandardMaterial({ color: 0xb3aea4, roughness: 0.9, side: THREE.DoubleSide });
     const structGeos = [];
@@ -338,6 +343,7 @@ export class Roads {
       scene.add(m);
     }
 
+    this.buildJunctions(scene, world.roads);
     this.crossings = world.crossings;
     this.buildCrossings(scene);
 
@@ -369,7 +375,7 @@ export class Roads {
           road,
           dir,
           lane,
-          s: (i / n) * road.path.length + rng() * 20,
+          s: road.closed ? (i / n) * road.path.length + rng() * 20 : 14 + ((i + 0.3 * rng()) / n) * Math.max(0, road.path.length - 28),
           v: 0,
           vmax: (T.vmax[0] + rng() * (T.vmax[1] - T.vmax[0])) * (express ? 1.6 - lane * 0.08 : 1),
           color: T.colors[Math.floor(rng() * T.colors.length)],
@@ -417,6 +423,174 @@ export class Roads {
    * Concrete for the raised parts of a road: parapets and box girder on piers where it is high,
    * solid retaining walls on the low part of a ramp, a median barrier on the expressway.
    */
+  /**
+   * Junction boxes: where streets meet, a plain patch of asphalt covers the overlap of the two
+   * road surfaces, so lane lines stop at the junction instead of running through each other.
+   * Side streets get a white give-way line across the lane that enters the junction.
+   */
+  buildJunctions(scene, roads) {
+    const ground = roads.filter((r) => !r.base);
+    const boxes = [];
+    const tan = (road, s) => road.path.tangent(Math.max(0, Math.min(road.path.length, s)), { x: 0, z: 0 });
+    // a junction is a point and, for each road meeting there, the stretch of it [sa, sb] to cover
+    const add = (x, z, arms) => {
+      const near = boxes.find((b) => Math.hypot(b.x - x, b.z - z) < 30);
+      if (!near) return boxes.push({ x, z, arms });
+      // another street meeting at the same junction: one box covers them all
+      for (const a of arms) if (a.stop || !near.arms.some((b) => b.road === a.road)) near.arms.push(a);
+    };
+    const sinAt = (a, sa, b, sb) => {
+      const ta = tan(a, sa);
+      const tb = tan(b, sb);
+      return Math.max(0.35, Math.abs(ta.x * tb.z - ta.z * tb.x));
+    };
+    for (const r of ground) {
+      for (const l of r.links) {
+        if (l.road.base) continue;
+        const sEnd = l.end ? r.path.length : 0;
+        const sin = sinAt(r, sEnd, l.road, l.s);
+        const p = r.path.sample(sEnd, { x: 0, z: 0 });
+        const a = l.road.half / sin + 1.5;
+        const b = r.half / sin + 4;
+        add(p.x, p.z, [
+          { road: r, sa: l.end ? sEnd - a : 0, sb: l.end ? sEnd : a, stop: l.end ? 1 : -1 },
+          { road: l.road, sa: l.s - b, sb: l.s + b },
+        ]);
+      }
+    }
+    for (let i = 0; i < ground.length; i++)
+      for (let j = i + 1; j < ground.length; j++) {
+        const A = ground[i];
+        const B = ground[j];
+        for (const h of intersectPaths(A.path, B.path, 3)) {
+          if (Math.abs(A.y(h.sa) - B.y(h.sb)) > 0.3) continue; // one passes over the other
+          const sin = Math.max(0.35, h.sin);
+          const a = B.half / sin + 4;
+          const b = A.half / sin + 4;
+          add(h.x, h.z, [
+            { road: A, sa: h.sa - a, sb: h.sa + a },
+            { road: B, sa: h.sb - b, sb: h.sb + b },
+          ]);
+        }
+      }
+
+    const geos = { 1: [], 2: [] };
+    const lineGeos = [];
+    // dead ends (a street stopping at a station forecourt): a round turning circle
+    for (const r of ground) {
+      if (r.closed || !r.traffic) continue;
+      for (const end of [0, 1]) {
+        if (r.links.some((l) => l.end === end)) continue;
+        const s = end ? r.path.length : 0;
+        const p = r.path.sample(s, { x: 0, z: 0 });
+        const t = r.path.tangent(s, { x: 0, z: 0 });
+        const R = r.half + 3.5;
+        const cx = p.x - t.x * (end ? R - 2 : -(R - 2));
+        const cz = p.z - t.z * (end ? R - 2 : -(R - 2));
+        const y = r.y(s);
+        const pos = [];
+        const uv = [];
+        const N = 24;
+        for (let i = 0; i < N; i++) {
+          const a0 = (i / N) * Math.PI * 2;
+          const a1 = ((i + 1) / N) * Math.PI * 2;
+          for (const [x, z] of [[cx, cz], [cx + Math.cos(a1) * R, cz + Math.sin(a1) * R], [cx + Math.cos(a0) * R, cz + Math.sin(a0) * R]]) {
+            pos.push(x, y + 0.005, z);
+            uv.push(x / 12, z / 12);
+          }
+        }
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        g.computeVertexNormals();
+        if (g.attributes.normal.getY(0) < 0) {
+          const A = g.attributes.position.array;
+          for (let i = 0; i < A.length; i += 9) for (let c = 0; c < 3; c++) [A[i + 3 + c], A[i + 6 + c]] = [A[i + 6 + c], A[i + 3 + c]];
+          g.computeVertexNormals();
+        }
+        geos[r.lanes > 1 ? 2 : 1].push(g);
+      }
+    }
+    const p = { x: 0, z: 0 };
+    const t = { x: 0, z: 0 };
+    for (const box of boxes) {
+      const pts = [];
+      let y = 0;
+      let ymin = Infinity;
+      let lanes = 1;
+      for (const arm of box.arms) {
+        const R = arm.road;
+        const L = R.path.length;
+        const wrap = (s) => (R.closed ? ((s % L) + L) % L : Math.max(0, Math.min(L, s)));
+        lanes = Math.max(lanes, R.lanes);
+        const n = Math.max(2, Math.ceil((arm.sb - arm.sa) / 2));
+        for (let k = 0; k <= n; k++) {
+          const s = wrap(arm.sa + ((arm.sb - arm.sa) * k) / n);
+          R.path.sample(s, p);
+          R.path.tangent(s, t);
+          const ys = R.y(s);
+          y = Math.max(y, ys);
+          ymin = Math.min(ymin, ys);
+          for (const o of [-R.half, R.half]) pts.push([p.x + t.z * o, p.z - t.x * o]);
+        }
+      }
+      if (y - ymin > 0.15) continue; // on a ramp or a level crossing hump: leave it alone
+      const H = hull(pts);
+      const pos = [];
+      const uv = [];
+      for (let k = 1; k < H.length - 1; k++)
+        for (const q of [H[0], H[k + 1], H[k]]) {
+          pos.push(q[0], y + 0.005, q[1]);
+          uv.push(q[0] / 12, q[1] / 12);
+        }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      g.computeVertexNormals();
+      geos[lanes > 1 ? 2 : 1].push(g);
+      // give-way line on the street that ends here, across the lane coming into the junction
+      for (const arm of box.arms) {
+        if (!arm.stop) continue;
+        const R = arm.road;
+        const s = arm.stop > 0 ? arm.sa - 0.6 : arm.sb + 0.6;
+        R.path.sample(s, p);
+        R.path.tangent(s, t);
+        const side = -arm.stop; // vehicles heading for the junction keep to this side
+        const o0 = side * 0.25;
+        const o1 = side * (R.half - 0.5);
+        const q = [];
+        for (const [o, ds] of [[o0, -0.25], [o1, -0.25], [o1, 0.25], [o0, 0.25]]) q.push([p.x + t.z * o + t.x * ds, p.z - t.x * o + t.z * ds]);
+        const lp = [];
+        for (const i of [0, 2, 1, 0, 3, 2]) lp.push(q[i][0], y + 0.01, q[i][1]);
+        const lg = new THREE.BufferGeometry();
+        lg.setAttribute('position', new THREE.Float32BufferAttribute(lp, 3));
+        lg.computeVertexNormals();
+        if (lg.attributes.normal.getY(0) < 0) {
+          // keep faces pointing up
+          const a = lg.attributes.position.array;
+          for (let i = 0; i < a.length; i += 9) for (let c = 0; c < 3; c++) [a[i + 3 + c], a[i + 6 + c]] = [a[i + 6 + c], a[i + 3 + c]];
+          lg.computeVertexNormals();
+        }
+        lineGeos.push(lg);
+      }
+    }
+    for (const lanes of [1, 2]) {
+      if (!geos[lanes].length) continue;
+      const mat = new THREE.MeshStandardMaterial({ map: asphaltTexture(lanes), roughness: 0.92, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+      const m = new THREE.Mesh(mergeGeometries(geos[lanes]), mat);
+      m.receiveShadow = true;
+      m.name = 'junctions';
+      scene.add(m);
+    }
+    if (lineGeos.length) {
+      const mat = new THREE.MeshStandardMaterial({ color: 0xe8e6df, roughness: 0.8, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 });
+      const m = new THREE.Mesh(mergeGeometries(lineGeos), mat);
+      m.receiveShadow = true;
+      scene.add(m);
+    }
+    this.junctions = boxes;
+  }
+
   buildStructure(road, structGeos, pierGeos) {
     const W = this.world;
     const P = road.path;
@@ -630,33 +804,66 @@ export class Roads {
   }
 
   moveVehicles(dt) {
+    const mod = (x, n) => ((x % n) + n) % n;
     const groups = new Map();
-    for (const v of this.vehicles) {
-      const k = v.road.name + v.dir + ':' + v.lane;
+    // by road identity, not name: two streets in different towns may share a name
+    const key = (road, dir, lane) => road.uid * 16 + (dir > 0 ? 8 : 0) + lane;
+    const add = (k, item) => {
       if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(v);
+      groups.get(k).push(item);
+    };
+    for (const v of this.vehicles) {
+      if (v.turn) {
+        // a turning vehicle still blocks the lane it is leaving, and the lane it is joining
+        const T = v.turn;
+        if (T.d < T.len * 0.6) add(key(T.from.road, T.from.dir, T.from.lane), { ghost: true, s: T.from.s + T.from.dir * Math.min(T.d, 6), L: v.L });
+        add(key(T.to.road, T.to.dir, 0), { ghost: true, s: T.to.s - T.to.dir * Math.max(0, T.len - T.d), L: v.L });
+        continue;
+      }
+      add(key(v.road, v.dir, v.lane), v);
     }
     for (const list of groups.values()) {
-      const road = list[0].road;
+      const first = list.find((x) => !x.ghost);
+      if (!first) continue;
+      const road = first.road;
       const L = road.path.length;
-      const dir = list[0].dir;
+      const closed = road.closed;
+      const dir = first.dir;
       list.sort((a, b) => dir * (a.s - b.s));
       for (let i = 0; i < list.length; i++) {
         const v = list[i];
-        const lead = list[(i + 1) % list.length];
+        if (v.ghost) continue;
         let gap = Infinity;
-        if (lead !== v) {
-          gap = (((dir * (lead.s - v.s)) % L) + L) % L;
-          gap -= lead.L;
-        }
+        if (closed) {
+          const lead = list[(i + 1) % list.length];
+          if (lead !== v) gap = mod(dir * (lead.s - v.s), L) - lead.L;
+        } else if (i + 1 < list.length) gap = dir * (list[i + 1].s - v.s) - list[i + 1].L;
         let vt = Math.min(v.vmax, Math.sqrt(2 * 2.5 * Math.max(0, gap - 3.5)));
+        // the end of a street: slow down to turn into the next road (or turn round)
+        if (!closed) vt = Math.min(vt, 4 + Math.sqrt(2 * 2.5 * Math.max(0, (dir > 0 ? L - v.s : v.s) - 2)));
+        // side streets coming up: decide once whether to turn in, and if so slow down for it
+        if (v.lane === 0) {
+          for (const sd of road.side) {
+            if (!sd.road.traffic) continue;
+            let d = dir * (sd.s - v.s);
+            if (closed) d = mod(d, L);
+            if (d < 0 || d > 45) continue;
+            if (v.rolled !== sd || this.time - v.rolledT > 30) {
+              v.rolled = sd;
+              v.rolledT = this.time;
+              // only if there is room left to slow down for the corner
+              v.plan = this.rng() < 0.35 && d > 3 + Math.max(0, v.v * v.v - 36) / (2 * 2.2) ? sd : null;
+            }
+            if (v.plan === sd) vt = Math.min(vt, 4.5 + Math.sqrt(2 * 2.2 * Math.max(0, d - 2)));
+          }
+        }
         // stop line before an active level crossing
         v.stopped = false;
         for (const c of road.crossings) {
           if (!c.lights) continue;
           const stopS = c.sRoad - dir * c.stopDist;
-          const d = (((dir * (stopS - v.s)) % L) + L) % L;
-          if (d > 160) continue;
+          const d = closed ? mod(dir * (stopS - v.s), L) : dir * (stopS - v.s);
+          if (d < 0 || d > 160) continue;
           // too close to stop safely -> carry on across
           if (d < (v.v * v.v) / (2 * 7) - 0.5 && c.barrier < 0.2) continue;
           vt = Math.min(vt, Math.sqrt(2 * 2.5 * Math.max(0, d - 0.5)));
@@ -664,15 +871,155 @@ export class Roads {
         }
         if (v.v < vt) v.v = Math.min(vt, v.v + 2.0 * dt);
         else v.v = Math.max(vt, v.v - 7 * dt);
-        v.s = (((v.s + dir * v.v * dt) % L) + L) % L;
+        v.s = closed ? mod(v.s + dir * v.v * dt, L) : Math.min(L, Math.max(0, v.s + dir * v.v * dt));
       }
     }
+    for (const v of this.vehicles) {
+      if (v.turn) this.steer(v, dt);
+      else this.junction(v);
+    }
+  }
+
+  /** Lane-centre point and heading for a vehicle at arc length s of a road. */
+  lanePoint(road, s, dir, lane, edge) {
+    const P = road.path;
+    const p = P.sample(s, { x: 0, z: 0 });
+    const t = P.tangent(s, { x: 0, z: 0 });
+    const o = -dir * (LANE_W * (lane + 0.5) + edge);
+    return { x: p.x + t.z * o, z: p.z - t.x * o, tx: t.x * dir, tz: t.z * dir, y: road.y(s) };
+  }
+
+  /** Is the start of a lane free for a vehicle to turn into (front at sFront, going dir)? */
+  laneFree(road, sFront, dir, self) {
+    const L = road.path.length;
+    for (const o of this.vehicles) {
+      if (o === self) continue;
+      if (o.turn) {
+        if (o.turn.to.road === road && o.turn.to.dir === dir && Math.abs(o.turn.to.s - sFront) < 16) return false;
+        continue;
+      }
+      if (o.road !== road || o.dir !== dir || o.lane !== 0) continue;
+      let ds = dir * (o.s - sFront);
+      if (road.closed) ds = ((ds % L) + L * 1.5) % L - L / 2;
+      if (ds > -14 && ds < o.L + 6) return false;
+    }
+    return true;
+  }
+
+  /** Begin a turn: a smooth curve from where the vehicle is to a point a little way into the new lane. */
+  startTurn(v, road, sEntry, dir, k = 0) {
+    const L2 = road.path.length;
+    const wrap = (x) => (road.closed ? ((x % L2) + L2) % L2 : Math.min(L2, Math.max(0, x)));
+    const sc = wrap(sEntry);
+    const sFront = wrap(sEntry + (dir * v.L) / 2);
+    const A = this.lanePoint(v.road, v.s - (v.dir * v.L) / 2, v.dir, v.lane, v.edge);
+    const B = this.lanePoint(road, sc, dir, 0, v.edge);
+    const D = Math.hypot(B.x - A.x, B.z - A.z);
+    const c = k || Math.max(2.5, D * 0.45);
+    const pts = [A, { x: A.x + A.tx * c, z: A.z + A.tz * c }, { x: B.x - B.tx * c, z: B.z - B.tz * c }, B];
+    const N = 24;
+    const lut = [0];
+    let prev = this.bez(pts, 0);
+    for (let i = 1; i <= N; i++) {
+      const q = this.bez(pts, i / N);
+      lut.push(lut[i - 1] + Math.hypot(q.x - prev.x, q.z - prev.z));
+      prev = q;
+    }
+    v.turn = {
+      pts,
+      lut,
+      len: lut[N],
+      d: 0,
+      y0: A.y,
+      y1: B.y,
+      from: { road: v.road, dir: v.dir, lane: v.lane, s: v.s },
+      to: { road, dir, s: sFront },
+    };
+    v.plan = null;
+    v.v = Math.min(v.v, 6);
+  }
+
+  bez(P, t) {
+    const u = 1 - t;
+    const a = u * u * u;
+    const b = 3 * u * u * t;
+    const c = 3 * u * t * t;
+    const d = t * t * t;
+    return { x: a * P[0].x + b * P[1].x + c * P[2].x + d * P[3].x, z: a * P[0].z + b * P[1].z + c * P[2].z + d * P[3].z };
+  }
+
+  /** Follow the turning curve; at its end the vehicle belongs to the new road. */
+  steer(v, dt) {
+    const T = v.turn;
+    v.v = Math.min(v.v + 1.5 * dt, 6.5);
+    T.d += v.v * dt;
+    if (T.d < T.len) return;
+    v.road = T.to.road;
+    v.dir = T.to.dir;
+    v.lane = 0;
+    v.s = T.to.s;
+    v.turn = null;
+  }
+
+  /** Reaching the end of a street, or the mouth of a side street the driver wants to take. */
+  junction(v) {
+    const road = v.road;
+    const L = road.path.length;
+    if (!road.closed) {
+      const end = v.dir > 0 ? 1 : 0;
+      if (end ? v.s >= L - 1.5 : v.s <= 1.5) {
+        const link = road.links.find((l) => l.end === end && l.road.traffic);
+        if (link) {
+          const dirs = this.rng() < 0.5 ? [1, -1] : [-1, 1];
+          for (const d2 of dirs) {
+            const sEntry = link.s + d2 * 9;
+            // no room that way (the two streets meet end to end): only the other direction
+            const L2 = link.road.path.length;
+            if (!link.road.closed && (sEntry + d2 * v.L < 0 || sEntry + d2 * v.L > L2)) continue;
+            if (this.laneFree(link.road, sEntry + (d2 * v.L) / 2, d2, v)) return this.startTurn(v, link.road, sEntry, d2);
+          }
+          v.v = 0; // wait for a gap in the traffic
+          return;
+        }
+        // a dead end: turn round in a U
+        const sEntry = v.s - (v.dir * v.L) / 2;
+        if (this.laneFree(road, sEntry - (v.dir * v.L) / 2, -v.dir, v)) this.startTurn(v, road, sEntry, -v.dir, 5);
+        else v.v = 0;
+        return;
+      }
+    }
+    const sd = v.plan;
+    if (!sd) return;
+    let d = v.dir * (sd.s - v.s);
+    if (road.closed) d = ((d % L) + L) % L;
+    if (d > 2.5) return;
+    const L2 = sd.road.path.length;
+    const d2 = sd.end ? -1 : 1;
+    const sEntry = sd.end ? L2 - 9 : 9;
+    if (this.laneFree(sd.road, sEntry + (d2 * v.L) / 2, d2, v)) this.startTurn(v, sd.road, sEntry, d2);
+    else v.plan = null; // blocked: carry straight on
   }
 
   placeVehicles() {
     const p = this._p;
     const t = this._t;
     for (const v of this.vehicles) {
+      if (v.turn) {
+        const T = v.turn;
+        // arc length -> curve parameter
+        let i = 1;
+        while (i < T.lut.length - 1 && T.lut[i] < T.d) i++;
+        const f = Math.min(1, Math.max(0, (T.d - T.lut[i - 1]) / (T.lut[i] - T.lut[i - 1] || 1)));
+        const u = (i - 1 + f) / (T.lut.length - 1);
+        const a = this.bez(T.pts, Math.max(0, u - 0.02));
+        const b = this.bez(T.pts, Math.min(1, u + 0.02));
+        const q = this.bez(T.pts, u);
+        const yaw = Math.atan2(b.x - a.x, b.z - a.z);
+        this._q.setFromEuler(this._e.set(0, yaw, 0, 'YXZ'));
+        this._m.compose(this._v.set(q.x, T.y0 + (T.y1 - T.y0) * u, q.z), this._q, this._one);
+        for (const im of v.meshes) im.setMatrixAt(v.inst, this._m);
+        continue;
+      }
       const P = v.road.path;
       const sc = v.s - (v.dir * v.L) / 2;
       P.sample(sc, p);

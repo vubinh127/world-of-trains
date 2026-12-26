@@ -1,5 +1,6 @@
 /**
- * Procedural train sounds with WebAudio (no audio files), modelled on real recordings:
+ * Train sounds with WebAudio: real recordings (public/sounds) where we have them, with procedural
+ * stand-ins until they have loaded:
  *  - rolling noise in three bands (rumble, roar, wind) that follow the speed,
  *  - rail-joint clacks scheduled per axle as each wheelset really crosses a joint (every 25 m),
  *  - flange squeal in tight curves,
@@ -20,11 +21,25 @@ const SAMPLES = {
   'horn-hs': 'horn-hs.wav',
   'horn-metro': 'horn-metro.wav',
   'horn-dmu': 'horn-dmu.ogg',
-  'horn-steam': 'horn-steam.ogg',
+  'horn-steam': 'whistle-steam.mp3',
   rolling: 'rolling.ogg',
-  diesel: 'diesel-engine.ogg',
   steam: 'steam-chuff.ogg',
+  // seamless loops: `period` seconds of audio, padded with PAD seconds of wrapped audio each side
+  steamWork: { file: 'steam-work.mp3', period: 6.2 }, // a locomotive working hard (≈3.2 beats/s)
+  dieselIdle: { file: 'diesel-idle.mp3', period: 6 },
+  dieselWork: { file: 'diesel-work.mp3', period: 6 },
+  electric: { file: 'electric-hum.mp3', period: 6 }, // transformer and blowers of an electric loco
+  bell: { file: 'crossing-bell.mp3', period: 5.64, bus: 'direct' },
+  traffic: { file: 'traffic.mp3', period: 18, bus: 'ambient' },
+  // inside the cars (recorded inside real trains: they are not muffled again)
+  inHs: { file: 'interior-hs.mp3', period: 22, bus: 'direct' },
+  inEmu: { file: 'interior-emu.mp3', period: 12, bus: 'direct' },
+  inCoach: { file: 'interior-coach.mp3', period: 22, bus: 'direct' },
+  doors: { file: 'doors.mp3', shot: true },
 };
+const PAD = 0.25;
+// interior recording per train type, and the speed (m/s) it was recorded at
+const INTERIOR = { hs: ['inHs', 62], metro: ['inEmu', 22], dmu: ['inCoach', 18], electric: ['inCoach', 22], diesel: ['inCoach', 18], steam: ['inCoach', 14] };
 
 /*
  * Air horns: each bell is a vibrating diaphragm driving a flared trumpet, so the tone is a buzzy,
@@ -309,18 +324,34 @@ export class TrainAudio {
     this.samples = {};
     this.loops = {};
     const base = (import.meta.env && import.meta.env.BASE_URL) || '/';
-    for (const [key, file] of Object.entries(SAMPLES)) {
-      fetch(`${base}sounds/${file}`)
+    // outdoor ambience (traffic) has its own muffling: through the car body it's dull and quiet
+    this.ambF = this.filter('lowpass', 12000, 0.5);
+    this.ambF.connect(this.master);
+    for (const [key, spec] of Object.entries(SAMPLES)) {
+      const o = typeof spec === 'string' ? { file: spec } : spec;
+      fetch(`${base}sounds/${o.file}`)
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status))))
         .then((b) => this.ctx.decodeAudioData(b))
         .then((buf) => {
-          const smp = { buf };
+          const smp = { buf, ...o };
           if (key.startsWith('horn')) smp.blast = this.findBlast(buf);
           this.samples[key] = smp;
-          if (!key.startsWith('horn')) this.startLoop(key, buf);
+          if (!key.startsWith('horn') && !o.shot) this.startLoop(key, buf, o);
         })
-        .catch((e) => console.warn('sound not available, using the synthesized one:', file, e.message));
+        .catch((e) => console.warn('sound not available, using the synthesized one:', o.file, e.message));
     }
+  }
+
+  /** A recorded one-shot (doors), straight to the output. */
+  shot(key, vol = 1, muffle = 0) {
+    const S = this.ready && this.samples && this.samples[key];
+    if (!S || vol < 0.01) return;
+    const src = this.ctx.createBufferSource();
+    src.buffer = S.buf;
+    const g = this.gain(vol * 0.6);
+    const f = this.filter('lowpass', muffle || 14000, 0.5);
+    src.connect(f).connect(g).connect(this.master);
+    src.start(this.ctx.currentTime + 0.02);
   }
 
   /**
@@ -364,13 +395,20 @@ export class TrainAudio {
     return blast;
   }
 
-  startLoop(key, buf) {
+  startLoop(key, buf, o = {}) {
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.loop = true;
+    let offset = Math.random() * buf.duration;
+    if (o.period) {
+      src.loopStart = PAD;
+      src.loopEnd = Math.min(buf.duration, PAD + o.period);
+      offset = PAD + Math.random() * o.period;
+    }
     const g = this.gain(0);
-    src.connect(g).connect(this.tone);
-    src.start(0, Math.random() * buf.duration);
+    const dest = o.bus === 'direct' ? this.master : o.bus === 'ambient' ? this.ambF : this.tone;
+    src.connect(g).connect(dest);
+    src.start(0, offset);
     this.loops[key] = { src, g };
   }
 
@@ -614,31 +652,47 @@ export class TrainAudio {
   }
 
   /**
-   * Continuous sounds. o = { speed, accel, type, curve (1/R), vol, muffle (Hz, 0 = outside),
-   *   tunnel, engine (0..1 how close we are to the engine), bell (0..1) }
+   * Continuous sounds. o = { speed, accel, load (0..1 engine effort), type, curve (1/R), vol,
+   *   muffle (Hz, 0 = outside), tunnel, engine (0..1 how close we are to the engine), bell (0..1),
+   *   inside (riding in a car), traffic (0..1 road traffic nearby), valley (0..1 open mountain echo) }
    */
   update(dt, o) {
     if (!this.ready) return;
-    const ctx = this.ctx;
-    const t = ctx.currentTime;
-    const { speed, accel = 0, type = 'electric', curve = 0, vol, muffle, tunnel, engine = 0, bell = 0 } = o;
+    const t = this.ctx.currentTime;
+    const { speed, accel = 0, type = 'electric', curve = 0, vol, muffle, tunnel, engine = 0, bell = 0, inside = false, traffic = 0, valley = 0 } = o;
     const sp = Math.min(1.4, Math.max(0, speed / 30));
     const moving = Math.min(1, speed / 2);
     const boost = tunnel ? 1.9 : 1;
-
     const L = this.loops || {};
+
+    // inside a car: the recording made inside a real train of that kind carries the ride
+    const [inKey, vRec] = INTERIOR[type] || INTERIOR.electric;
+    let interior = 0;
+    for (const k of ['inHs', 'inEmu', 'inCoach']) {
+      const lp = L[k];
+      if (!lp) continue;
+      const on = inside && k === inKey;
+      if (on) {
+        interior = 1;
+        lp.src.playbackRate.setTargetAtTime(Math.max(0.6, Math.min(1.25, 0.55 + (0.45 * speed) / vRec)), t, 0.5);
+      }
+      lp.g.gain.setTargetAtTime(on ? 0.75 * Math.min(1, speed / 6) * (tunnel ? 1.5 : 1) : 0, t, 0.4);
+    }
+    const bed = interior ? 0.3 : 1;
+
     // recorded wheels on rail: the recording speeds up and gets louder with the train
-    const synthBed = L.rolling ? 0.25 : 1;
+    const synthBed = (L.rolling ? 0.25 : 1) * bed;
     if (L.rolling) {
       L.rolling.src.playbackRate.setTargetAtTime(0.55 + 0.55 * Math.min(1.2, sp), t, 0.4);
-      L.rolling.g.gain.setTargetAtTime(vol * (0.15 + 1.1 * Math.min(1, sp)) * moving * boost, t, 0.3);
+      L.rolling.g.gain.setTargetAtTime(vol * (0.15 + 1.1 * Math.min(1, sp)) * moving * boost * bed, t, 0.3);
     }
     this.rumbleG.gain.setTargetAtTime(vol * (0.1 + 0.7 * sp) * moving * boost * synthBed, t, 0.25);
     this.rumbleF.frequency.setTargetAtTime(90 + 240 * sp + (tunnel ? 100 : 0), t, 0.3);
     this.roarG.gain.setTargetAtTime(vol * 0.32 * sp * sp * moving * boost * synthBed, t, 0.3);
     this.roarF.frequency.setTargetAtTime(420 + 520 * sp, t, 0.4);
     this.windG.gain.setTargetAtTime(vol * 0.16 * sp * sp * sp * (muffle ? 0.4 : 1) * boost, t, 0.4);
-    this.wet.gain.setTargetAtTime(tunnel ? 0.75 : 0.1, t, 0.3);
+    // tunnels ring; open mountain valleys give a long, soft echo
+    this.wet.gain.setTargetAtTime(tunnel ? 0.75 : 0.1 + 0.25 * valley, t, 0.3);
     // outside, distance also takes away the highs
     this.tone.frequency.setTargetAtTime(muffle || 900 + 9000 * Math.min(1, vol * 1.6), t, 0.15);
 
@@ -646,8 +700,8 @@ export class TrainAudio {
     const sq = speed > 3 ? Math.max(0, Math.min(1, (curve - 1 / 380) * 600)) : 0;
     this.squealG.gain.setTargetAtTime(vol * sq * 0.5 * Math.min(1, speed / 12) * (0.6 + 0.4 * Math.sin(t * 1.7) ** 2), t, 0.2);
 
-    // engines
-    const load = Math.max(0, Math.min(1, accel / 0.5));
+    // engines: how hard they work (accelerating, or pulling up a gradient)
+    const load = o.load !== undefined ? Math.max(0, Math.min(1, o.load)) : Math.max(0, Math.min(1, accel / 0.5));
     const ev = vol * engine;
     const electric = type === 'electric' || type === 'hs' || type === 'metro';
     if (electric) {
@@ -659,13 +713,29 @@ export class TrainAudio {
       const whine = speed > 0.3 ? 0.04 + 0.08 * load + 0.03 * Math.min(1, speed / 25) : 0.012;
       this.motorG.gain.setTargetAtTime(ev * whine, t, 0.3);
     } else this.motorG.gain.setTargetAtTime(0, t, 0.2);
+    if (L.electric) {
+      // a real electric locomotive: transformer hum and cooling blowers, louder under load
+      const k = type === 'electric' ? 1 : type === 'metro' ? 0.45 : type === 'hs' ? 0.6 : 0;
+      L.electric.src.playbackRate.setTargetAtTime(0.95 + 0.12 * load + 0.08 * Math.min(1, speed / 30), t, 0.5);
+      L.electric.g.gain.setTargetAtTime(ev * k * (0.35 + 0.45 * load), t, 0.4);
+    }
 
     const dieselOn = type === 'diesel' || type === 'dmu';
-    if (L.diesel) {
-      L.diesel.src.playbackRate.setTargetAtTime((type === 'dmu' ? 1.15 : 0.9) * (1 + 0.45 * Math.max(load, Math.min(1, speed / 25) * 0.6)), t, 0.6);
-      L.diesel.g.gain.setTargetAtTime(dieselOn ? ev * (0.5 + 0.6 * load) : 0, t, 0.4);
+    const realDiesel = L.dieselIdle || L.dieselWork;
+    if (realDiesel) {
+      // two real recordings: an idling engine and one working hard, cross-faded by the load
+      const notch = Math.max(load, Math.min(1, speed / 25) * 0.35);
+      const r = type === 'dmu' ? 1.12 : 1;
+      if (L.dieselIdle) {
+        L.dieselIdle.src.playbackRate.setTargetAtTime(r * (1 + 0.25 * notch), t, 0.6);
+        L.dieselIdle.g.gain.setTargetAtTime(dieselOn ? ev * (0.75 - 0.55 * notch) : 0, t, 0.5);
+      }
+      if (L.dieselWork) {
+        L.dieselWork.src.playbackRate.setTargetAtTime(r * (0.88 + 0.18 * notch), t, 0.8);
+        L.dieselWork.g.gain.setTargetAtTime(dieselOn ? ev * (0.08 + 1.0 * notch) : 0, t, 0.6);
+      }
     }
-    if (dieselOn && !L.diesel) {
+    if (dieselOn && !realDiesel) {
       const idle = type === 'dmu' ? 38 : 26;
       const rpm = idle * (1 + 0.9 * Math.max(load, Math.min(1, speed / 25) * 0.6));
       this.diesel.frequency.setTargetAtTime(rpm, t, 0.6);
@@ -675,10 +745,16 @@ export class TrainAudio {
       this.dieselG.gain.setTargetAtTime(ev * (0.12 + 0.16 * load), t, 0.4);
     } else this.dieselG.gain.setTargetAtTime(0, t, 0.2);
 
+    const steamOn = type === 'steam' && speed > 0.3;
     if (L.steam) {
-      const run = type === 'steam' && speed > 0.3;
       L.steam.src.playbackRate.setTargetAtTime(Math.max(0.5, Math.min(1.8, 0.45 + speed / 9)), t, 0.5);
-      L.steam.g.gain.setTargetAtTime(run ? ev * (0.55 + 0.4 * load) : 0, t, 0.3);
+      L.steam.g.gain.setTargetAtTime(steamOn ? ev * (0.55 + 0.2 * load) * (L.steamWork ? 1 - 0.55 * load : 1) : 0, t, 0.3);
+    }
+    if (L.steamWork) {
+      // the hard-working exhaust: beats follow the wheels (4 per turn of the 1.56 m drivers)
+      const beats = (4 * speed) / (Math.PI * 1.56);
+      L.steamWork.src.playbackRate.setTargetAtTime(Math.max(0.6, Math.min(2, beats / 3.2)), t, 0.4);
+      L.steamWork.g.gain.setTargetAtTime(steamOn ? ev * (0.12 + 1.0 * load) : 0, t, 0.4);
     }
     if (type === 'steam' && ev > 0.01 && !L.steam) {
       // 4 exhaust beats per driving-wheel revolution (1.56 m wheels)
@@ -695,19 +771,27 @@ export class TrainAudio {
       }
     }
 
-    // level crossing bell
-    if (bell > 0.01) {
+    // level crossing bell: a real crossing signal, or the synthesized one until it has loaded
+    if (L.bell) L.bell.g.gain.setTargetAtTime(Math.min(1, bell) * 0.5, t, 0.1);
+    else if (bell > 0.01) {
       this.bellAcc += dt * 2.2;
       while (this.bellAcc >= 1) {
         this.bellAcc -= 1;
         this.bellDing(t + 0.02, bell);
       }
     }
+
+    // street traffic nearby (horns, engines, tyres)
+    if (L.traffic) {
+      L.traffic.g.gain.setTargetAtTime(Math.min(1, traffic) * (inside ? 0.25 : 0.55), t, 0.6);
+      this.ambF.frequency.setTargetAtTime(inside ? 700 : 12000, t, 0.3);
+    }
   }
 }
 
 export const HORN_FOR_EVENT = {
   tunnel: 'tunnel',
+  bridge: 'long',
   crossing: 'crossing',
   depart: 'depart',
   approach: 'short',

@@ -244,14 +244,16 @@ function interior(P, L, { windows, winW, sillY = 2.75, topY = 3.6, ceilY = 4.1, 
       P.box(seatColor, 0.95, bench ? 0.55 : 0.72, 0.1, sx, bench ? 2.65 : 2.72, z - 0.22, 'interior');
       if (!bench) P.box(seatColor, 0.95, 0.14, 0.14, sx, 3.12, z - 0.22, 'interior');
       P.box('dark', 0.7, 0.42, 0.36, sx, 2.02, z + 0.05, 'interior');
-      // a window seat if a window is close
-      const near = windows.find((w) => Math.abs(w - z) < winW / 2 + 0.15);
+      // a window seat if the row faces a window squarely (not a pillar). The eye sits over the
+      // inner half of the seat, as a passenger leaning back does, so the window frame, the
+      // seat in front and a strip of the carriage are in view as well as the landscape.
+      const near = windows.find((w) => Math.abs(w - z) < winW / 2 - 0.05);
       if (near !== undefined) {
         seats.push({
           index: seats.length,
           side: s,
-          local: new THREE.Vector3(s * 1.0, 3.02, z + 0.04),
-          baseYaw: s > 0 ? -Math.PI / 2 - 0.38 : Math.PI / 2 + 0.38,
+          local: new THREE.Vector3(s * (wall - 0.68), Math.min(3.02, sillY + 0.32), z + 0.04),
+          baseYaw: s > 0 ? -Math.PI / 2 - 0.22 : Math.PI / 2 + 0.22,
         });
       }
     }
@@ -380,7 +382,7 @@ export function buildCoach({ style = 'modern', L = 20 } = {}) {
 /* ================================================================== */
 /* Locomotives                                                        */
 /* ================================================================== */
-function cabInterior(P, { zBack, zFront, dashZ, dashTop = 2.85, wall = 1.36, ceil = 4.12, seatZ, seatX = 0 }) {
+function cabInterior(P, { zBack, zFront, dashZ, dashTop = 2.85, wall = 1.36, ceil = 4.12, seatZ, seatX = 0.55 }) {
   const len = zFront - zBack;
   const zc = (zBack + zFront) / 2;
   P.box('floor', 2.6, 0.04, len, 0, FLOOR, zc, 'interior');
@@ -395,8 +397,13 @@ function cabInterior(P, { zBack, zFront, dashZ, dashTop = 2.85, wall = 1.36, cei
     const sc = new THREE.BoxGeometry(0.34, 0.2, 0.01).rotateX(1.0).translate(sx, dashTop + 0.135, dashZ - 0.262);
     P.add(sc, 'screen', 'lamp');
   }
-  P.box('metal', 0.06, 0.3, 0.06, 0.82, dashTop + 0.15, dashZ - 0.4, 'interior');
-  P.box('red', 0.08, 0.08, 0.08, 0.82, dashTop + 0.32, dashZ - 0.4, 'interior');
+  // driver's desk: throttle and brake handles either side of the seat, a sun visor above
+  const hx = seatX;
+  P.box('metal', 0.05, 0.28, 0.05, hx + 0.3, dashTop + 0.14, dashZ - 0.42, 'interior');
+  P.box('red', 0.08, 0.08, 0.08, hx + 0.3, dashTop + 0.3, dashZ - 0.42, 'interior');
+  P.box('metal', 0.05, 0.22, 0.05, hx - 0.32, dashTop + 0.11, dashZ - 0.42, 'interior');
+  P.box('dark', 0.12, 0.06, 0.06, hx - 0.32, dashTop + 0.24, dashZ - 0.42, 'interior');
+  P.box('dark', 0.7, 0.02, 0.32, hx, ceil - 0.08, dashZ - 0.05, 'interior');
   P.box('seat', 0.6, 0.14, 0.6, seatX, 2.3, seatZ, 'interior');
   P.box('seat', 0.6, 0.85, 0.12, seatX, 2.8, seatZ - 0.32, 'interior');
   P.box('dark', 0.25, 0.45, 0.25, seatX, 2.05, seatZ, 'interior');
@@ -449,7 +456,7 @@ export function buildElectricLoco() {
     L,
     bogie: bo,
     parts: P,
-    eye: new THREE.Vector3(0, 3.45, H - 1.65),
+    eye: new THREE.Vector3(0.55, 3.4, H - 1.95),
     lights: [new THREE.Vector3(-0.92, 2.62, H + 0.15), new THREE.Vector3(0.92, 2.62, H + 0.15), new THREE.Vector3(0, 4.12, H - 0.8)],
   };
 }
@@ -506,15 +513,17 @@ export function buildDieselLoco() {
   P.box('interior', 2.84, 2.45, 0.05, 0, 3.07, cabR + 0.06, 'interior');
   P.box('dash', 0.9, 0.8, 0.6, 0.75, 2.4, cabF - 0.45, 'interior');
   P.box('metal', 0.05, 0.25, 0.05, 0.5, 2.9, cabF - 0.6, 'interior');
-  P.box('seat', 0.55, 0.14, 0.55, 0.75, 2.3, cabR + 1.0, 'interior');
-  P.box('seat', 0.55, 0.8, 0.12, 0.75, 2.75, cabR + 0.7, 'interior');
+  // tall driver's chair: the driver looks out over the nose through the high front windows
+  P.box('dark', 0.2, 0.6, 0.2, 0.75, 2.15, cabR + 1.0, 'interior');
+  P.box('seat', 0.55, 0.14, 0.55, 0.75, 2.52, cabR + 1.0, 'interior');
+  P.box('seat', 0.55, 0.8, 0.12, 0.75, 2.97, cabR + 0.7, 'interior');
   P.box('lampW', 0.3, 0.02, 0.6, 0, 4.28, (cabR + cabF) / 2, 'lamp');
   return {
     kind: 'loco',
     L,
     bogie: bo,
     parts: P,
-    eye: new THREE.Vector3(0.72, 3.58, cabR + 1.25),
+    eye: new THREE.Vector3(0.68, 3.84, cabR + 1.2),
     lights: [new THREE.Vector3(0, 3.22, H - 0.3)],
   };
 }
@@ -553,7 +562,7 @@ export function buildHighSpeedPower() {
   const bo = H - 3.6;
   bogie(P, -bo, { r: 0.46, wb: 2.6 });
   bogie(P, bo, { r: 0.46, wb: 2.6 });
-  cabInterior(P, { zBack: H - 7.6, zFront: H - 4.2, dashZ: H - 4.9, dashTop: 3.0, wall: 1.3, ceil: 3.95, seatZ: H - 6.5 });
+  cabInterior(P, { zBack: H - 7.6, zFront: H - 4.2, dashZ: H - 4.9, dashTop: 3.0, wall: 1.3, ceil: 3.95, seatZ: H - 6.5, seatX: 0 });
   return {
     kind: 'loco',
     L,
@@ -699,7 +708,7 @@ export function buildDMU({ cab = true } = {}) {
     bogie: bo,
     parts: P,
     seats,
-    eye: new THREE.Vector3(0, 3.42, H - 1.35),
+    eye: new THREE.Vector3(0.55, 3.36, H - 1.72),
     lights: [new THREE.Vector3(-0.85, 2.32, H + 0.2), new THREE.Vector3(0.85, 2.32, H + 0.2)],
   };
 }
@@ -788,8 +797,8 @@ export function buildMetroCar({ cab = true, panto = false } = {}) {
   const seats = interior(P, L, { windows: win, winW, zMin, zMax, sillY: 2.5, topY: 3.46, ceilY: 3.9, wall: 1.36, seatPitch: 1.15 });
   const out = { kind: cab ? 'cab' : 'coach', L, bogie: bo, parts: P, seats };
   if (cab) {
-    cabInterior(P, { zBack: H - 2.4, zFront: H - 0.25, dashZ: H - 0.6, dashTop: 2.85, wall: 1.3, ceil: 3.95, seatZ: H - 1.6 });
-    out.eye = new THREE.Vector3(0, 3.35, H - 1.4);
+    cabInterior(P, { zBack: H - 2.4, zFront: H - 0.25, dashZ: H - 0.6, dashTop: 2.85, wall: 1.3, ceil: 3.95, seatZ: H - 1.6, seatX: 0.5 });
+    out.eye = new THREE.Vector3(0.5, 3.3, H - 1.72);
     out.lights = [new THREE.Vector3(-0.92, 2.28, H + 0.2), new THREE.Vector3(0.92, 2.28, H + 0.2)];
   }
   return out;

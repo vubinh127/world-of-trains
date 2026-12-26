@@ -16,6 +16,20 @@ export const METRO_GAP = 2.1; // each metro track sits this far from the viaduct
 export const EXPRESS_Y = 19.5; // deck level of the elevated expressway (above the metro)
 export const OVERPASS_Y = 9.6; // deck level of a road bridge over the railway
 
+// Mountains north of the main line that the pass line ("Tuyến Đèo") winds through: two peaks
+// either side of the saddle, a peak between the pass and the main-line hill, and the knoll the
+// spiral loop runs round. (x, z, height, radius)
+export const PASS_PEAKS = [
+  { x: -170, z: -1165, h: 120, r: 175 },
+  { x: 430, z: -1190, h: 135, r: 190 },
+  { x: 140, z: -880, h: 80, r: 135 },
+  { x: -660, z: -965, h: 85, r: 150 },
+  { x: 870, z: -930, h: 90, r: 160 },
+  { x: -430, z: -905, h: 40, r: 58 }, // knoll inside the spiral
+  { x: 110, z: -1045, h: 24, r: 240 }, // the saddle itself, broad and low
+];
+export const PASS_GRADE = 0.034; // steepest gradient of the pass line (3.4 %)
+
 const MAIN_PTS = [
   [820, -60], [835, 180], [770, 420], [580, 600], [310, 700], [40, 725], [-250, 700], [-520, 610], [-700, 430],
   [-660, 230], [-540, 50], [-600, -170], [-730, -340], [-580, -540], [-330, -660], [-60, -720], [220, -715],
@@ -50,8 +64,8 @@ export const ROADS = [
     lanes: 2, // two lanes per direction
     pts: [[150, -330], [420, -330], [620, -300], [860, -200], [1000, -20], [1010, 200], [880, 330], [700, 170], [560, 100], [380, 120], [230, 60], [100, -140]],
   },
-  { name: 'Phố Ga Trung Tâm', traffic: false, closed: false, pts: [[790, 58], [650, 45], [520, 10], [395, -95]] },
-  { name: 'Phố Ga Tây Sơn', traffic: false, closed: false, pts: [[-548, 548], [-500, 470], [-430, 318]] },
+  { name: 'Phố Ga Trung Tâm', traffic: true, closed: false, pts: [[790, 58], [650, 45], [520, 10], [395, -95]] },
+  { name: 'Phố Ga Tây Sơn', traffic: true, closed: false, pts: [[-548, 548], [-500, 470], [-430, 318]] },
 ];
 
 // centre line of the metro viaduct (closed loop around the city centre, crossing the main line twice)
@@ -199,12 +213,16 @@ export function buildNetwork() {
   });
   makeStation(cross, { name: 'Ga Bờ Hồ', near: [130, 268], kind: 'pass', half: 60, side: 1 });
 
+  const pass = buildPass(main, at);
+
   const junctions = [
     [{ line: main, s: J.P1 }, { line: legS, s: 0 }],
     [{ line: legS, s: 'end' }, { line: legN, s: 0 }, { line: mountain, s: 0 }],
     [{ line: legN, s: 'end' }, { line: main, s: J.P2 }],
     [{ line: main, s: J.J1 }, { line: cross, s: 0 }],
     [{ line: cross, s: 'end' }, { line: main, s: J.J2 }],
+    [{ line: main, s: pass.jW }, { line: pass, s: 0 }],
+    [{ line: pass, s: 'end' }, { line: main, s: pass.jE }],
   ];
   for (const l of [main, mountain, legS, legN, cross]) l.yAt = () => 0;
 
@@ -243,7 +261,141 @@ export function buildNetwork() {
   }
 
   const hsr = buildHSR();
-  return { lines: [main, mountain, legS, legN, cross, metroA, metroB, hsr], junctions, main, mountain, legS, legN, cross, metroA, metroB, hsr };
+  return { lines: [main, mountain, legS, legN, cross, metroA, metroB, hsr, pass], junctions, main, mountain, legS, legN, cross, metroA, metroB, hsr, pass };
+}
+
+/*
+ * City streets that run alongside the railway (like the streets beside the tracks through a real
+ * city centre). Each one is built from the track geometry at a fixed offset, wider where the
+ * station building and its forecourt stand; their ends join the ring roads, so traffic flows
+ * from street to street.
+ */
+export function parallelRoads(net) {
+  const { main, cross } = net;
+  const along = (line, xa, za, xb, zb, off, extra = []) => {
+    const P = line.path;
+    const sa = P.project(xa, za);
+    const len = P.ahead(sa, P.project(xb, zb));
+    const pts = [];
+    const n = Math.max(2, Math.round(len / 30));
+    for (let i = 0; i <= n; i++) {
+      const s = P.wrap(sa + (i / n) * len);
+      let o = off;
+      for (const st of line.stations) {
+        let ds = Math.abs(s - st.s);
+        if (P.closed) ds = Math.min(ds, P.length - ds);
+        const wide = Math.sign(off) * (st.kind === 'big' ? 54 : 42);
+        o += (wide - off) * smooth(st.half + 90, st.half + 30, ds) * (Math.abs(wide) > Math.abs(o) ? 1 : 0);
+      }
+      const f = frameAt(P, s);
+      pts.push([f.p.x + f.n.x * o, f.p.z + f.n.z * o]);
+    }
+    return pts;
+  };
+  return [
+    {
+      name: 'Đường Song Hành Ga Trung Tâm',
+      traffic: true,
+      closed: false,
+      pts: [[505, -197], [610, -152], [705, -126], ...along(main, 812, -110, 812, 305, -27), [765, 346], [640, 350], [520, 350], [438, 346]],
+    },
+    {
+      name: 'Đường Ven Tuyến Ngang',
+      traffic: true,
+      closed: false,
+      pts: [[408, 368], ...along(cross, 370, 404, -280, 96, -30), [-338, 62]],
+    },
+  ];
+}
+
+/*
+ * Mountain pass: a one-way alternative to the main line through Hầm Đồi Bắc. It leaves the main
+ * line after Ga Đồi Thông, climbs into the northern mountains, gains height in a full spiral loop
+ * (the track passes over itself on a stone arch bridge), stops at Ga Đỉnh Đèo on the saddle,
+ * then runs down the far side and rejoins the main line after Ga Mây Trắng. Not electrified, so
+ * only diesel and steam trains take it; each of them picks the tunnel or the pass at random.
+ */
+function buildPass(main, at) {
+  const dt = main.stations.find((s) => s.name === 'Ga Đồi Thông');
+  const mt = main.stations.find((s) => s.name === 'Ga Mây Trắng');
+  const jW = Math.max(main.path.project(-455, -608), dt.zone.s1 + 70);
+  const jE = Math.max(main.path.project(724, -372), mt.zone.s1 + 80);
+  const pass = line({
+    id: 8,
+    name: 'Tuyến Đèo',
+    path: new TrackPath(
+      'Tuyến Đèo',
+      anchored([
+        at(jW),
+        { p: [-352, -760], t: [0.2, -1] },
+        { p: [-338, -890], t: [-0.2, -1] },
+        // spiral loop round the knoll, climbing all the way
+        { p: [-410, -985], t: [-1, -0.25] },
+        { p: [-515, -945], t: [-0.4, 1] },
+        { p: [-495, -840], t: [0.8, 0.55] },
+        { p: [-400, -828], t: [1, -0.2] },
+        // ... over its own track, then along the mountainside to the saddle
+        { p: [-255, -885], t: [0.88, -0.48] },
+        { p: [-85, -990], t: [0.88, -0.47] },
+        { p: [80, -1040], t: [1, 0] },
+        { p: [290, -1035], t: [1, 0.12] },
+        // down the eastern side
+        { p: [520, -985], t: [0.85, 0.5] },
+        { p: [660, -880], t: [0.4, 0.92] },
+        { p: [700, -700], t: [0.05, 1] },
+        { p: [708, -540], t: [0.12, 1] },
+        at(jE),
+      ]),
+      false
+    ),
+    branch: true,
+    pass: true,
+    profile: true,
+    vlim: 12, // tight curves in the mountains
+    blockLen: 380,
+    color: '#8d5a2b',
+  });
+  pass.jW = jW;
+  pass.jE = jE;
+  const st = makeStation(pass, { name: 'Ga Đỉnh Đèo', near: [80, -1040], kind: 'pass', half: 60 });
+
+  // vertical profile: level off the junctions, steady climb, level through the summit station,
+  // steeper descent; vertical curves by smoothing the corners
+  const L = pass.path.length;
+  const F = 170;
+  const p0 = st.zone.s0 - 70;
+  const p1 = st.zone.s1 + 70;
+  const H = Math.min(PASS_GRADE * 0.8 * (p0 - F), PASS_GRADE * (L - F - p1));
+  const n = Math.ceil(L) + 1;
+  let ys = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = i;
+    ys[i] = s < F ? 0 : s < p0 ? (H * (s - F)) / (p0 - F) : s <= p1 ? H : s < L - F ? (H * (L - F - s)) / (L - F - p1) : 0;
+  }
+  for (let pass2 = 0; pass2 < 2; pass2++) {
+    const R = 35;
+    const sm = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let a = 0;
+      let c = 0;
+      for (let k = Math.max(0, i - R); k <= Math.min(n - 1, i + R); k++) {
+        a += ys[k];
+        c++;
+      }
+      sm[i] = a / c;
+    }
+    ys = sm;
+  }
+  ys[0] = 0;
+  ys[n - 1] = 0;
+  pass.summit = H;
+  pass.yAt = (s) => {
+    const f = Math.min(n - 1, Math.max(0, s));
+    const i = Math.min(n - 2, Math.floor(f));
+    return ys[i] + (ys[i + 1] - ys[i]) * (f - i);
+  };
+  pass.gradeAt = (s) => (pass.yAt(s + 4) - pass.yAt(s - 4)) / 8;
+  return pass;
 }
 
 /*

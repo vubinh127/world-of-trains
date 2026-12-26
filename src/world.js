@@ -3,7 +3,7 @@ import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { nightify } from './night.js';
 import { TrackPath, LanePath, PathField, sweep, frameAt, trackMatrix, beam, smooth, mulberry32, intersectPaths, toNonIndexed } from './track.js';
-import { MAP_SIZE, HALF, LAKE, WATER_Y, RING, HILL, BASIN, PLATFORM_Y, EDGE, PLATFORM_W, RIVER_PTS, ROADS, OVERPASS_Y, HSR_Z, HSR_PORTAL, HSR_Y, buildNetwork } from './layout.js';
+import { MAP_SIZE, HALF, LAKE, WATER_Y, RING, HILL, BASIN, PLATFORM_Y, EDGE, PLATFORM_W, RIVER_PTS, ROADS, OVERPASS_Y, HSR_Z, HSR_PORTAL, HSR_Y, PASS_PEAKS, buildNetwork, parallelRoads } from './layout.js';
 import { buildGraph } from './network.js';
 import { BuildingBatch, Occupancy, buildTown, stationBuilding, placeMatrix, signTexture } from './buildings.js';
 
@@ -29,6 +29,144 @@ function archShape(r, wall, bottom) {
   return s;
 }
 
+/**
+ * Inner streets of a town: parallel streets ~56 m apart across the blocks between the main roads,
+ * so the middle of the town is built up too (the houses line every street). Each street stops
+ * short of the railway, the river, the lake and station forecourts, and a street that ends near a
+ * main road is joined onto it (see the dead-end joining in buildWorld), so traffic flows through.
+ */
+const STREET_NAMES = ['Phố Hoa Sữa', 'Phố Bàng Lăng', 'Phố Phượng Vĩ', 'Phố Hàng Sấu', 'Phố Cây Gạo', 'Phố Hoa Ban', 'Phố Lộc Vừng', 'Phố Muồng Hoàng Yến', 'Phố Ngọc Lan', 'Phố Hoa Mai', 'Phố Bằng Lăng Tím', 'Phố Cơm Nguội', 'Phố Hoa Đào', 'Phố Trúc Xanh', 'Phố Hoa Sen', 'Phố Cây Me', 'Phố Hoa Giấy', 'Phố Tre Ngà', 'Phố Hoa Cúc', 'Phố Cây Đa', 'Phố Thông Reo', 'Phố Hoa Lan', 'Phố Cây Bàng', 'Phố Liễu Rủ'];
+function townStreets(towns, defs, trackLines, lines) {
+  const tracks = new PathField(trackLines.map((l) => l.path), 120);
+  const existing = new PathField(defs.filter((d) => !d.base).map((d) => new TrackPath(d.name, d.pts, !!d.closed)), 120);
+  const river = new PathField([new TrackPath('Sông', RIVER_PTS, false)], 120);
+  const stops = lines.flatMap((l) => l.stations).filter((st) => !st.elevated);
+  const SP = 56;
+  const STEP = 4;
+  const ok = (t, x, z) =>
+    Math.hypot(x - t.x, z - t.z) < t.r * 0.92 &&
+    tracks.dist(x, z) > 24 &&
+    existing.dist(x, z) > 26 &&
+    river.dist(x, z) > 45 &&
+    Math.hypot(x - LAKE.x, z - LAKE.z) > LAKE.r + 40 &&
+    !stops.some((st) => Math.hypot(x - st.x, z - st.z) < 80);
+  const out = [];
+  let n = 0;
+  for (const t of towns) {
+    // try both grid directions and keep the one that gives the longer streets
+    let best = [];
+    let bestLen = 0;
+    for (const a of [t.yaw, t.yaw + Math.PI / 2]) {
+      const ux = Math.sin(a);
+      const uz = Math.cos(a);
+      const runs = [];
+      let total = 0;
+      for (let k = -Math.floor(t.r / SP); k <= Math.floor(t.r / SP); k++) {
+        const ox = t.x + uz * k * SP;
+        const oz = t.z - ux * k * SP;
+        let run = [];
+        const flush = () => {
+          if (run.length * STEP >= 70) {
+            runs.push(run);
+            total += run.length * STEP;
+          }
+          run = [];
+        };
+        for (let d = -t.r; d <= t.r; d += STEP) {
+          const x = ox + ux * d;
+          const z = oz + uz * d;
+          if (ok(t, x, z)) run.push([x, z]);
+          else flush();
+        }
+        flush();
+      }
+      if (total > bestLen) {
+        bestLen = total;
+        best = runs;
+      }
+    }
+    for (const run of best) {
+      const a = run[0];
+      const b = run[run.length - 1];
+      const m = run[run.length >> 1];
+      const k = n++;
+      const name = STREET_NAMES[k % STREET_NAMES.length] + (k >= STREET_NAMES.length ? ' ' + (Math.floor(k / STREET_NAMES.length) + 1) : '');
+      out.push({ name, pts: [a, m, b], closed: false, traffic: true, inner: true });
+    }
+  }
+  return out;
+}
+
+/**
+ * No street may end in a field: a loose end with no road within joining distance gets a link
+ * road straight to the nearest point of another street that it can reach without crossing the
+ * railway or water (and without getting closer to the tracks than it already is). The dead-end
+ * joining in buildWorld then makes it a proper junction.
+ */
+function connectEnds(defs, trackLines) {
+  const tracks = new PathField(trackLines.map((l) => l.path), 120);
+  const river = new PathField([new TrackPath('Sông', RIVER_PTS, false)], 120);
+  const ground = defs.filter((d) => !d.base);
+  const paths = new Map(ground.map((d) => [d, new TrackPath(d.name, d.pts, !!d.closed)]));
+  const JOIN = 40;
+  for (const d of ground) {
+    if (d.closed) continue;
+    for (const k of [0, 1]) {
+      const E = k ? d.pts[d.pts.length - 1] : d.pts[0];
+      const cands = [];
+      for (const o of ground) {
+        // an inner street links to a main road, so the town's streets can't form an island
+        if (o === d || (d.inner && o.inner)) continue;
+        const P = paths.get(o);
+        const q = { x: 0, z: 0 };
+        for (let s = 0; s <= P.length; s += 4) {
+          P.sample(s, q);
+          cands.push([Math.hypot(q.x - E[0], q.z - E[1]), q.x, q.z]);
+        }
+      }
+      cands.sort((a, b) => a[0] - b[0]);
+      if (!cands.length || cands[0][0] < JOIN) continue; // close enough: joined as it is
+      const t0 = tracks.dist(E[0], E[1]);
+      const clear = ([len, x, z]) => {
+        for (let f = 6 / len; f <= 1; f += 4 / len) {
+          const px = E[0] + (x - E[0]) * f;
+          const pz = E[1] + (z - E[1]) * f;
+          if (tracks.dist(px, pz) < Math.min(14, t0 - 0.5)) return false;
+          if (river.dist(px, pz) < 30 || Math.hypot(px - LAKE.x, pz - LAKE.z) < LAKE.r + 25) return false;
+        }
+        return true;
+      };
+      // prefer a road ahead of (or beside) the street's end: a link doubling back is a hairpin
+      const Bk = k ? d.pts[d.pts.length - 2] : d.pts[1];
+      const ul0 = Math.hypot(E[0] - Bk[0], E[1] - Bk[1]) || 1;
+      const ahead = ([len, x, z]) => ((E[0] - Bk[0]) * (x - E[0]) + (E[1] - Bk[1]) * (z - E[1])) / (ul0 * len) > 0.15;
+      // a main street whose only way on doubles back (a station approach) keeps its dead end,
+      // which gets a turning circle; an inner street must reach a main road at both ends
+      const T = cands.find((c) => c[0] < 320 && ahead(c) && clear(c)) || (d.inner ? cands.find((c) => c[0] < 320 && clear(c)) : null);
+      if (!T) continue;
+      // stop just short of the other road's centre line: the joining step snaps the end onto it
+      const f = (T[0] - 2) / T[0];
+      const P2 = [E[0] + (T[1] - E[0]) * f, E[1] + (T[2] - E[1]) * f];
+      // round the corner where the link leaves the street: drop the old end point and put a
+      // point a little way along the link instead, so the spline makes a gentle bend
+      const pts = k ? d.pts.slice() : d.pts.slice().reverse();
+      const B = pts[pts.length - 2];
+      const ul = Math.hypot(E[0] - B[0], E[1] - B[1]) || 1;
+      const vl = Math.hypot(P2[0] - E[0], P2[1] - E[1]) || 1;
+      const dot = ((E[0] - B[0]) * (P2[0] - E[0]) + (E[1] - B[1]) * (P2[1] - E[1])) / (ul * vl);
+      if (dot < 0.77 && pts.length > 2) {
+        pts.pop();
+        const c = Math.min(10, vl / 3);
+        pts.push([E[0] + ((P2[0] - E[0]) / vl) * c, E[1] + ((P2[1] - E[1]) / vl) * c]);
+      }
+      pts.push(P2);
+      d.pts = k ? pts : pts.reverse();
+      paths.set(d, new TrackPath(d.name, d.pts, false));
+    }
+  }
+  return defs;
+}
+
 /* ------------------------------------------------------------------ */
 export function buildWorld(scene) {
   const rng = mulberry32(20261225);
@@ -39,7 +177,12 @@ export function buildWorld(scene) {
   for (const l of lines) for (const z of l.zones) z.foul = z.ramp * FOUL;
 
   const river = new TrackPath('Sông', RIVER_PTS, false);
-  const roads = ROADS.map((r) => ({ ...r, lanes: r.lanes || 1, base: r.base || 0, path: new TrackPath(r.name, r.pts, r.closed), half: (r.lanes || 1) * LANE_W + 0.4, crossings: [], overs: [] }));
+  const TOWNS = [
+    { name: 'Trung Tâm', x: 640, z: 20, r: 250, fill: 60, apartments: 7, yaw: 0.18 },
+    { name: 'Tây Sơn', x: -470, z: 420, r: 190, fill: 45, apartments: 0, yaw: -0.4 },
+  ];
+  const mainRoads = [...ROADS, ...parallelRoads(net)];
+  const roads = connectEnds([...mainRoads, ...townStreets(TOWNS, mainRoads, groundLines, lines)], groundLines).map((r) => ({ ...r, lanes: r.lanes || 1, base: r.base || 0, path: new TrackPath(r.name, r.pts, !!r.closed), half: (r.lanes || 1) * LANE_W + 0.4, crossings: [], overs: [], links: [], side: [] }));
   // Dead-end streets: join each loose end onto the centre line of a nearby ground-level road
   for (const r of roads) {
     if (r.closed) continue;
@@ -57,13 +200,29 @@ export function buildWorld(scene) {
           if (d < best) {
             best = d;
             bp = [q.x, q.z];
+            r._join = r._join || {};
+            r._join[k ? 1 : 0] = { road: o, x: q.x, z: q.z };
           }
         }
       }
       if (bp) pts[k] = bp;
+      else if (r._join) delete r._join[k ? 1 : 0];
     }
     r.pts = pts;
     r.path = new TrackPath(r.name, pts, false);
+  }
+  // junctions between streets: a vehicle reaching the joined end of a street drives on along the
+  // other road, and one passing a side street may turn into it
+  for (const r of roads) {
+    if (!r._join) continue;
+    for (const end of [0, 1]) {
+      const j = r._join[end];
+      if (!j) continue;
+      const sj = j.road.path.project(j.x, j.z);
+      r.links.push({ end, road: j.road, s: sj });
+      j.road.side.push({ s: sj, road: r, end });
+    }
+    delete r._join;
   }
   const trackField = new PathField(paths);
   const riverField = new PathField([river], 120);
@@ -96,11 +255,7 @@ export function buildWorld(scene) {
   }
   const sites = stations.filter((s) => s.site).map((s) => ({ ...s.site, st: s }));
 
-  const TOWNS = [
-    { name: 'Trung Tâm', x: 640, z: 20, r: 250, fill: 60, apartments: 7, yaw: 0.18 },
-    { name: 'Tây Sơn', x: -470, z: 420, r: 190, fill: 45, apartments: 0, yaw: -0.4 },
-  ];
-  const flats = [...sites.map((s) => ({ x: s.x, z: s.z, r: s.r })), ...TOWNS.map((t) => ({ x: t.x, z: t.z, r: t.r * 0.8 }))];
+  const flats = [...sites.filter((s) => !s.st.line.profile).map((s) => ({ x: s.x, z: s.z, r: s.r })), ...TOWNS.map((t) => ({ x: t.x, z: t.z, r: t.r * 0.8 }))];
 
   /* ---------- Height functions ---------- */
   const noise = new ImprovedNoise();
@@ -113,6 +268,10 @@ export function buildWorld(scene) {
     h += smooth(RING[0], RING[1], r) * (210 + 110 * n2 + 80 * n1);
     const dh = Math.hypot(x - HILL.x, z - HILL.z);
     h += HILL.h * smooth(HILL.r, 25, dh) * (0.85 + 0.35 * n2);
+    for (const pk of PASS_PEAKS) {
+      const dp = Math.hypot(x - pk.x, z - pk.z);
+      if (dp < pk.r * 2.2) h += pk.h * Math.exp(-2 * (dp / pk.r) ** 2) * (0.85 + 0.3 * n2);
+    }
     const db = Math.hypot(x - BASIN.x, z - BASIN.z);
     h += (8 + n2 * 3 - h) * smooth(BASIN.r + 150, BASIN.r, db);
     return h;
@@ -149,12 +308,16 @@ export function buildWorld(scene) {
 
   // Terrain: flattened along tracks, roads and town plazas; lake and river carved in.
   const hn = { d: 0, path: -1, s: 0 };
-  const height = (x, z) => {
-    trackField.nearest(x, z, hn);
+  // lines at ground level flatten the land to 0; lines with a vertical profile (the pass) are
+  // handled separately below: the land is cut and filled to their own rail level
+  const flatLines = lines.filter((l) => !l.profile);
+  const flatField = new PathField(flatLines.map((l) => l.path));
+  const height0 = (x, z) => {
+    flatField.nearest(x, z, hn);
     const d = hn.d;
     let mask = smooth(16, 110, d);
     if (hn.path >= 0) {
-      const ln = lines[hn.path];
+      const ln = flatLines[hn.path];
       const LL = ln.path.length;
       for (const t of ln.tunnels) {
         const inside = hn.s >= t.sa && hn.s <= t.sb;
@@ -170,7 +333,9 @@ export function buildWorld(scene) {
         if (k > 0) mask += (smooth(10, 42, d) - mask) * k;
       }
     }
-    mask = Math.min(mask, smooth(7, 40, roadField.dist(x, z)));
+    // the terrain mesh has ~11 m cells: keep the land level well beyond the road edge so no
+    // triangle of a hillside can reach across the carriageway
+    mask = Math.min(mask, smooth(26, 64, roadField.dist(x, z)));
     for (const f of flats) {
       const df = Math.hypot(x - f.x, z - f.z);
       if (df < f.r + 80) mask = Math.min(mask, smooth(f.r, f.r + 80, df));
@@ -181,6 +346,108 @@ export function buildWorld(scene) {
     const k = smooth(42, 13, riverField.dist(x, z));
     h += (RIVER_BED - h) * k;
     return h;
+  };
+
+  /* ---------- Lines on a gradient: cuttings, embankments and viaducts ---------- */
+  // Along the track the land is held to the formation level within w metres, then rises
+  // (cutting, 45°) or falls (embankment, ~33°) to meet the natural ground. Where the track is
+  // more than 7 m above the natural ground it runs on a viaduct instead of an embankment, and
+  // where the line passes over itself (the spiral) the upper track is always on a bridge.
+  const profLines = lines.filter((l) => l.profile);
+  const PG = 60;
+  const pgrid = new Map();
+  const pbox = { x0: Infinity, x1: -Infinity, z0: Infinity, z1: -Infinity };
+  const passBridges = [];
+  for (const line of profLines) {
+    const P = line.path;
+    const L = P.length;
+    const q = { x: 0, z: 0 };
+    const pts = [];
+    for (let s = 0; s <= L; s += 3) {
+      P.sample(s, q);
+      pts.push({ s, x: q.x, z: q.z, y: line.yAt(s) });
+    }
+    // where the line crosses itself: the upper of the two tracks gets a bridge centred there
+    const forced = [];
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 60; j < pts.length; j++) {
+        const a = pts[i];
+        const b = pts[j];
+        if (Math.abs(a.x - b.x) > 5 || Math.abs(a.z - b.z) > 5) continue;
+        const d = Math.hypot(a.x - b.x, a.z - b.z);
+        if (d > 3.5) continue;
+        const up = a.y > b.y ? a : b;
+        const low = a.y > b.y ? b : a;
+        if (!forced.some((f) => Math.abs(f.s - up.s) < 20)) forced.push({ s: up.s, lowS: low.s, clear: up.y - low.y });
+      }
+    }
+    // natural ground along the centre line decides embankment or viaduct
+    const high = pts.map((p) => p.y - height0(p.x, p.z) > 7);
+    const ranges = [];
+    let start = -1;
+    for (let i = 0; i <= pts.length; i++) {
+      const on = i < pts.length && high[i];
+      if (on && start < 0) start = i;
+      if (!on && start >= 0) {
+        if ((i - start) * 3 > 20) ranges.push([pts[start].s - 10, pts[i - 1].s + 10]);
+        start = -1;
+      }
+    }
+    for (const f of forced) ranges.push([f.s - 34, f.s + 34]);
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const r of ranges) {
+      const last = merged[merged.length - 1];
+      if (last && r[0] < last[1] + 25) last[1] = Math.max(last[1], r[1]);
+      else merged.push([Math.max(30, r[0]), Math.min(L - 30, r[1])]);
+    }
+    for (const [s0, s1] of merged) passBridges.push({ line, s0, s1, cross: forced.find((f) => f.s > s0 && f.s < s1) || null });
+    const onBridge = (s) => merged.some(([a, b]) => s > a && s < b);
+    const stationW = (s) => {
+      let k = 0;
+      for (const st of line.stations) k = Math.max(k, smooth(st.half + 70, st.half + 20, Math.abs(s - st.s)));
+      return 12 + 24 * k;
+    };
+    for (const p of pts) {
+      const item = [p.x, p.z, p.y, stationW(p.s), onBridge(p.s) ? 1 : 0];
+      const key = Math.floor(p.x / PG) * 100000 + Math.floor(p.z / PG);
+      let arr = pgrid.get(key);
+      if (!arr) pgrid.set(key, (arr = []));
+      arr.push(item);
+      pbox.x0 = Math.min(pbox.x0, p.x - 150);
+      pbox.x1 = Math.max(pbox.x1, p.x + 150);
+      pbox.z0 = Math.min(pbox.z0, p.z - 150);
+      pbox.z1 = Math.max(pbox.z1, p.z + 150);
+    }
+    line.bridges = merged;
+  }
+  const CUT = 1.5; // rock cuttings stand steep
+  const FILL = 0.65;
+  const height = (x, z) => {
+    const h = height0(x, z);
+    if (x < pbox.x0 || x > pbox.x1 || z < pbox.z0 || z > pbox.z1) return h;
+    let lo = -Infinity;
+    let hi = Infinity;
+    const ix = Math.floor(x / PG);
+    const iz = Math.floor(z / PG);
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        const arr = pgrid.get((ix + dx) * 100000 + iz + dz);
+        if (!arr) continue;
+        for (const [px, pz, py, w, br] of arr) {
+          const d = Math.hypot(px - x, pz - z);
+          if (br) {
+            hi = Math.min(hi, py - 2.4 + CUT * Math.max(0, d - 5));
+          } else {
+            const e = Math.max(0, d - w);
+            lo = Math.max(lo, py - 0.06 - FILL * e);
+            hi = Math.min(hi, py - 0.06 + CUT * e);
+          }
+        }
+      }
+    }
+    if (lo > hi) return hi; // the lower track wins
+    return Math.min(Math.max(h, lo), hi);
   };
 
   const lidY = (x, z, d) => {
@@ -223,6 +490,12 @@ export function buildWorld(scene) {
     if (h < 1.5 && nearWater(x, z)) {
       if (h < WATER_Y - 0.3) col.copy(mud);
       else col.lerp(sand, 0.85);
+    }
+    // cuttings show bare rock, embankments bare earth
+    if (x > pbox.x0 && x < pbox.x1 && z > pbox.z0 && z < pbox.z1) {
+      const dh = height0(x, z) - height(x, z);
+      if (dh > 1.2) col.lerp(rock, smooth(1.2, 6, dh) * 0.85);
+      else if (dh < -1.2) col.lerp(dirt, smooth(-1.2, -5, dh) * 0.65);
     }
     if (h > 55) col.lerp(rock, smooth(55, 110, h));
     if (h > 185) col.lerp(snow, smooth(185, 225, h));
@@ -448,7 +721,7 @@ export function buildWorld(scene) {
   /* ---------- Bridges (wherever a track crosses the river) ---------- */
   const steelMat = new THREE.MeshStandardMaterial({ color: 0x8a3427, roughness: 0.55, metalness: 0.4 });
   const bridges = [];
-  for (const line of groundLines) {
+  for (const line of groundLines.filter((l) => !l.profile)) {
     const path = line.path;
     const q = { x: 0, z: 0 };
     let start = null;
@@ -503,6 +776,84 @@ export function buildWorld(scene) {
     const truss = new THREE.Mesh(mergeGeometries(tGeos), steelMat);
     truss.castShadow = truss.receiveShadow = true;
     scene.add(truss);
+  }
+
+  /* ---------- Stone arch viaducts on the pass line ---------- */
+  {
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x9d9282, roughness: 1 });
+    const capMat = new THREE.MeshStandardMaterial({ color: 0x7b7468, roughness: 0.95 });
+    const geos = [];
+    const caps = [];
+    const SPAN = 15;
+    const PH = 1.3; // half width of a pier
+    const q = { x: 0, z: 0 };
+    for (const br of passBridges) {
+      const { line } = br;
+      const P = line.path;
+      // spans are laid out from the crossing, so the lower track runs through the middle of an arch
+      const c = br.cross ? br.cross.s : (br.s0 + br.s1) / 2;
+      const s0 = c - SPAN / 2 - SPAN * Math.ceil((c - SPAN / 2 - br.s0) / SPAN);
+      const s1 = c + SPAN / 2 + SPAN * Math.ceil((br.s1 - c - SPAN / 2) / SPAN);
+      br.s0 = s0;
+      br.s1 = s1;
+      geos.push(sweep(P, { s0, s1, step: 1.5 }, (s) => {
+        const Y = line.yAt(s);
+        return [[-2.75, Y - 1.25], [2.75, Y - 1.25], [2.75, Y + 0.05], [-2.75, Y + 0.05]];
+      }));
+      // parapets with a coping stone
+      for (const side of [-1, 1]) {
+        caps.push(sweep(P, { s0, s1, step: 1.5 }, (s) => {
+          const Y = line.yAt(s);
+          const o = side * 2.75;
+          return [[o - 0.25, Y - 1.35], [o - 0.25, Y + 1.0], [o + 0.25, Y + 1.0], [o + 0.25, Y - 1.35]];
+        }));
+      }
+      for (let a = s0; a < s1 - 1; a += SPAN) {
+        const b = a + SPAN;
+        const sm = (a + b) / 2;
+        const Y0 = line.yAt(a);
+        const Y1 = line.yAt(b);
+        let gmin = Infinity;
+        for (let k = 0; k <= 6; k++) {
+          const f = frameAt(P, a + (k / 6) * SPAN);
+          for (const o of [-2.7, 0, 2.7]) gmin = Math.min(gmin, height(f.p.x + f.n.x * o, f.p.z + f.n.z * o));
+        }
+        const r = SPAN / 2 - PH;
+        const crown = Math.min(Y0, Y1) - 1.6;
+        const spring = crown - r;
+        let bot = gmin - 1.5;
+        if (bot > spring - 0.4) bot = spring - 0.4;
+        const sh = new THREE.Shape();
+        sh.moveTo(-SPAN / 2, bot);
+        sh.lineTo(-SPAN / 2 + PH, bot);
+        sh.lineTo(-SPAN / 2 + PH, spring);
+        for (let i = 1; i < 16; i++) {
+          const th = Math.PI - (i / 16) * Math.PI;
+          sh.lineTo(Math.cos(th) * r, spring + Math.sin(th) * r);
+        }
+        sh.lineTo(SPAN / 2 - PH, spring);
+        sh.lineTo(SPAN / 2 - PH, bot);
+        sh.lineTo(SPAN / 2, bot);
+        sh.lineTo(SPAN / 2, Y1 - 1.2);
+        sh.lineTo(-SPAN / 2, Y0 - 1.2);
+        const g = new THREE.ExtrudeGeometry(sh, { depth: 5.0, bevelEnabled: false });
+        g.rotateY(-Math.PI / 2).translate(2.5, 0, 0).applyMatrix4(trackMatrix(P, sm));
+        geos.push(g);
+        // string course under the parapet and a pier cap at each pier
+        caps.push(new THREE.BoxGeometry(5.8, 0.4, 2 * PH + 0.5).translate(0, spring - 0.1, 0).applyMatrix4(trackMatrix(P, a)));
+      }
+    }
+    const strip = (list) => toNonIndexed(list).map((g) => (g.deleteAttribute('uv'), g.attributes.normal ? g : g.computeVertexNormals() || g));
+    if (geos.length) {
+      const m = new THREE.Mesh(mergeGeometries(strip(geos)), stoneMat);
+      m.castShadow = m.receiveShadow = true;
+      m.name = 'stone-viaduct';
+      scene.add(m);
+      const m2 = new THREE.Mesh(mergeGeometries(strip(caps)), capMat);
+      m2.castShadow = m2.receiveShadow = true;
+      scene.add(m2);
+    }
+    for (const br of passBridges) bridges.push(br);
   }
 
   /* ---------- Tunnels: hill lid + bore + portals ---------- */
@@ -708,9 +1059,9 @@ export function buildWorld(scene) {
   const glassGeos = [];
   for (const line of lines) {
     const P = line.path;
-    const Y = line.elev || 0;
     for (const st of line.stations) {
       if (st.shared) continue;
+      const Y = line.profile ? line.yAt(st.s) : line.elev || 0;
       const big = st.kind === 'big';
       const s0 = st.s - st.half;
       const s1 = st.s + st.half;
@@ -795,7 +1146,7 @@ export function buildWorld(scene) {
       const f = frameAt(P, st.s);
       const sg = st.buildingSide;
       const yaw = Math.atan2(-sg * f.n.x, -sg * f.n.z);
-      const y = Math.min(ground(st.site.x, st.site.z), 0.2);
+      const y = line.profile ? Y : Math.min(ground(st.site.x, st.site.z), 0.2);
       const m = placeMatrix(st.site.x, y - 0.1, st.site.z, yaw);
       stationBuilding(B, m, st, big);
       const w = big ? 62 : 22;
@@ -872,6 +1223,8 @@ export function buildWorld(scene) {
     line.hornPoints = [];
     for (const t of line.tunnels) line.hornPoints.push({ s: t.sa, kind: 'tunnel', dir: 1 }, { s: t.sb, kind: 'tunnel', dir: -1 });
     for (const c of crossings) if (c.line === line) line.hornPoints.push({ s: c.sLine, kind: 'crossing', dir: 0 });
+    // mountain line: a whistle before each viaduct, the sound echoing round the valley
+    for (const b of passBridges) if (b.line === line) line.hornPoints.push({ s: Math.max(5, b.s0 - 60), kind: 'bridge', dir: 0 });
   }
 
   /* ---------- Houses ---------- */
@@ -1012,5 +1365,7 @@ export function buildWorld(scene) {
     terrain,
     towns: TOWNS,
     houseCount,
+    passBridges,
+    height0,
   };
 }

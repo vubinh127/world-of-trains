@@ -168,7 +168,7 @@ function start() {
   function enterSeatCamera(fov) {
     controls.enabled = false;
     state.yaw = 0;
-    state.pitch = state.mode === 'cab' ? -0.06 : -0.1;
+    state.pitch = state.mode === 'cab' ? -0.13 : -0.08;
     camera.near = 0.05;
     camera.fov = fov;
     camera.updateProjectionMatrix();
@@ -377,6 +377,13 @@ function start() {
   }
   slider.addEventListener('input', () => env.setHour(parseFloat(slider.value)));
   playBtn.addEventListener('click', () => setPlaying(!env.playing));
+  // on a phone the clock is a small pill: tapping it opens the slider and the presets
+  $('time-label').addEventListener('click', () => $('timebar').classList.toggle('open'));
+  // phones have no H key: a button hides the interface to enjoy the view
+  $('ui-toggle').addEventListener('click', () => {
+    document.body.classList.toggle('hide-ui');
+    $('ui-toggle').textContent = document.body.classList.contains('hide-ui') ? '🙈' : '👁';
+  });
   for (const el of document.querySelectorAll('#timebar [data-hour]')) el.addEventListener('click', () => env.setHour(parseFloat(el.dataset.hour)));
   if (params.has('t')) setPlaying(false);
   setSound(audio.enabled);
@@ -453,8 +460,12 @@ function start() {
 
   function statusText(t) {
     if (t.inTunnel(0) || t.inTunnel(t.len)) return '🕳️ Đang chạy trong đường hầm';
-    if (t.onBridge(world.bridges)) return '🌉 Đang qua cầu sông';
+    const onPass = t.line.pass;
+    if (t.onBridge(world.bridges)) return onPass ? '🌉 Đang qua cầu đá trên đèo' : '🌉 Đang qua cầu sông';
     const st = t.status();
+    const pct = (g) => (Math.abs(g) * 100).toFixed(1).replace('.', ',');
+    if (st.kind !== 'dwell' && st.kind !== 'hold' && t.grade > 0.008) return `⛰️ Đang leo dốc ${pct(t.grade)}% · ${Math.round(t.v * 3.6)} km/h`;
+    if (st.kind !== 'dwell' && st.kind !== 'hold' && t.grade < -0.008) return `⛰️ Đang xuống dốc ${pct(t.grade)}%, hãm giữ tốc độ`;
     switch (st.kind) {
       case 'dwell':
         return `🚉 Đang đỗ tại ${st.name} · chạy sau ${st.t}s`;
@@ -582,7 +593,12 @@ function start() {
       const curve = listen.curvature();
       const ring = roads.nearestRinging(camera.position);
       const bell = ring < 400 ? (1 / (1 + (ring / 45) ** 2)) * (inside ? 0.45 : 1) : 0;
-      audio.update(dt, { speed: listen.speed, accel: accelOf(listen), type: listen.horn, curve, vol, muffle, tunnel, engine, bell });
+      // street traffic: how close the nearest road is (and how high above it we are)
+      const cp = camera.position;
+      const rd = Math.hypot(world.roadField.dist(cp.x, cp.z), Math.max(0, cp.y - world.ground(cp.x, cp.z)));
+      const traffic = 1 / (1 + (rd / 45) ** 2);
+      const valley = listen.line.pass || listen.line.region ? 1 : 0;
+      audio.update(dt, { speed: listen.speed, accel: accelOf(listen), load: listen.load, type: listen.horn, curve, vol, muffle, tunnel, engine, bell, inside, traffic, valley });
       audio.trainJoints(listen, carGain);
     }
     for (const t of trains) prevV.set(t, t.v);
@@ -592,6 +608,14 @@ function start() {
       for (const ev of t.events) {
         const pattern = HORN_FOR_EVENT[ev];
         if (pattern) honk(t, pattern);
+        // doors closing as a passenger train leaves the platform (heard inside, or close by)
+        if (ev === 'depart' && t.cfg.stops !== 'none') {
+          if (state.seat && state.seat.train === t) audio.shot('doors', 0.8);
+          else {
+            const d = nearestCar(t).d;
+            if (d < 80) audio.shot('doors', 0.6 / (1 + (d / 25) ** 2), 2500);
+          }
+        }
       }
       t.events.length = 0;
     }

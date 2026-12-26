@@ -72,6 +72,8 @@ const PAL = {
   metroA: { body: 0xf4f4f6, body2: 0xc9ced4, stripe: 0x8e44ad, roofeq: 0xb6bbc1, seat: 0x6a3d8f },
   metroB: { body: 0xf4f4f6, body2: 0xc9ced4, stripe: 0x1d9bd1, roofeq: 0xb6bbc1, seat: 0x23617f },
   bullet: { body: 0xf7f7f5, body2: 0x23272e, stripe: 0xd4a017, roof: 0xdfe3e8, seat: 0x37474f },
+  pass: { body: 0x8d3b24, body2: 0xe9dfc6, stripe: 0xe9dfc6, roof: 0x5d6066, seat: 0x6b4a2a },
+  passCoach: { body: 0x8d3b24, stripe: 0xe9dfc6, body2: 0xe8e8e8, door: 0xb39d84, seat: 0x6b4a2a },
 };
 
 const STOPS = {
@@ -199,6 +201,19 @@ export const TRAIN_DEFS = [
     cars: [['metroCab', PAL.metroB], ['metroMid', PAL.metroB], ['metroCab', PAL.metroB, true]],
   },
   {
+    name: 'Đèo Mây D9',
+    kind: 'Tàu khách địa phương · đầu máy diesel · hay leo đèo',
+    vmax: 20,
+    stops: 'all',
+    yields: true,
+    horn: 'diesel',
+    prefer: 'pass',
+    climb: 11,
+    color: '#8d3b24',
+    start: { line: 'pass', station: 'Ga Đỉnh Đèo', dwell: 8 },
+    cars: [['dloco', PAL.pass], ['coach', PAL.passCoach], ['coach', PAL.passCoach], ['coach', PAL.passCoach]],
+  },
+  {
     name: 'Tia Chớp 400',
     kind: 'Tàu siêu tốc 400 km/h · chạy xuyên núi',
     vmax: 400 / 3.6,
@@ -231,6 +246,10 @@ export class Train {
     this.stopsAt = STOPS[cfg.stops];
     this.yields = !!cfg.yields;
     this.electric = ELECTRIC.has(cfg.horn);
+    // how hard a gradient is for this train: freight and steam slow down most on the climb
+    this.climb = cfg.climb ?? (cfg.stops === 'none' ? 15 : cfg.horn === 'steam' ? 13 : this.electric ? 5 : 9);
+    this.grade = 0;
+    this.load = 0;
     this.v = 0;
     this.boost = 0;
     this.input = 0;
@@ -353,6 +372,14 @@ export class Train {
     this.tangentAt(30, this._b);
     return Math.acos(Math.min(1, this._a.x * this._b.x + this._a.z * this._b.z)) / 30;
   }
+  /** Gradient in the direction of travel at d metres behind the head (+ = uphill). */
+  gradeAt(d) {
+    const p = this.posAt(d);
+    const ln = p.edge.line;
+    if (!ln.gradeAt) return 0;
+    const st = this.steps[p.i] || this.steps[0];
+    return ln.gradeAt(p.edge.path.baseS(p.t)) * st.dir;
+  }
   hiddenAt(p) {
     const s = p.edge.path.baseS(p.t);
     return p.edge.line.tunnels.some((t) => t.hidden && s > t.sa + 6 && s < t.sb - 6);
@@ -467,6 +494,7 @@ export class Train {
       if (keep) return keep;
     }
     const w = opts.map((o) => {
+      if (o.edge.line.pass) return this.cfg.prefer === 'pass' ? 6 : 1.3;
       if (o.edge.region) return this.regionOK(o.edge) ? 1.3 : 0;
       if (o.edge.line.branch) return 0.9;
       return 1;
@@ -690,6 +718,7 @@ export class Train {
     if (this.input) this.boost = Math.max(-0.9, Math.min(0.9, this.boost + this.input * dt * 0.45));
     else this.boost += (0 - this.boost) * Math.min(1, dt * 0.35);
     if (Math.abs(this.boost) < 0.003 && !this.input) this.boost = 0;
+    if (this.state !== 'run') this.load *= Math.max(0, 1 - dt * 1.5);
 
     if (this.state === 'dwell') {
       this.v = 0;
@@ -731,9 +760,20 @@ export class Train {
       if (a.edge.vlim < vt) vt = Math.min(vt, Math.sqrt(a.edge.vlim * a.edge.vlim + 2 * DECEL * acc0));
       acc0 += a.edge.len;
     }
-    const acc = ACCEL * (1 + Math.max(0, this.boost) * 0.8);
+    // gradients: the whole train's weight pulls back on a climb, so the speed it can hold drops
+    // (a heavy freight crawls up the pass); downhill the driver holds it back on the brakes
+    const g = (this.gradeAt(0) + this.gradeAt(this.len / 2) + this.gradeAt(this.len)) / 3;
+    this.grade = g;
+    const up = Math.max(0, g);
+    if (up > 0) vt = Math.min(vt, vcap * Math.max(0.3, 1 - this.climb * up));
+    else if (g < 0) vt = Math.min(vt, vcap * Math.max(0.65, 1 + 7 * g));
+    const acc = ACCEL * (1 + Math.max(0, this.boost) * 0.8) * Math.max(0.2, 1 - this.climb * 1.3 * up);
+    const v0 = this.v;
     if (this.v < vt) this.v = Math.min(vt, this.v + acc * dt);
     else this.v = Math.max(vt, this.v - DECEL * 2 * dt);
+    // how hard the engine works (0..1): accelerating, or holding speed up a gradient
+    const work = Math.max(this.v > v0 + 1e-4 ? 0.75 : 0, Math.min(1, this.climb * up * 4)) * Math.min(1, 0.3 + this.v / 4);
+    this.load += (work - this.load) * Math.min(1, dt * 1.5);
 
     let step = Math.min(this.v * dt, Math.max(0, D));
     if (tg && (step >= tg.d - 0.02 || (tg.d < 0.3 && this.v < 0.5))) {
